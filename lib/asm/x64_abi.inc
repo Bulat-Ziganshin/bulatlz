@@ -132,38 +132,38 @@ endstruc
 ;   bulatlz_asm_opt_parser_deflate_k5_avx2
 ; =============================================================================
 
-%define OPT_PARSER_MAX_LEN      32
-%define OPT_PARSER_RENORM_CHUNK 4096
+%define OPT_PARSER_MAX_LEN        32
+%define OPT_PARSER_RENORM_CHUNK   4096
+%define OPT_PARSER_INV_M_ZERO_OFF 256 ; byte offset from .inv_m to row 0 (8 leading 32B rows -8..-1)
 
-; Fixed price tables for DEFLATE optimal parser (1280 bytes).
+; Fixed price tables + inverted length masks for DEFLATE optimal parser (2592 bytes).
 struc OptParserPrices
     .dist_prices:    resw 64  ; +0    (128 B)
     .lit_prices:     resd 256 ; +128  (1024 B)
     .len_packed:     resd 32  ; +1152 (128 B: e0 +0, o0 +32, e1 +64, o1 +96)
+    .inv_m:          resw 656 ; +1280 (1312 B: inv_m[-8..32], row 0 at +1536)
 endstruc
 
-%if OptParserPrices_size != 1280
-    %error "OptParserPrices_size mismatch with lib/asm/x64_abi.h (expected 1280)"
+%if OptParserPrices_size != 2592
+    %error "OptParserPrices_size mismatch with lib/asm/x64_abi.h (expected 2592)"
 %endif
 
-; Streaming context struct for AVX2 DEFLATE optimal parser (200 bytes).
+; Streaming context struct for AVX2 DEFLATE optimal parser (184 bytes).
 struc OptParserCtx
     .src:            resq 1   ; +0
-    .match_cur:      resq 1   ; +8
-    .match_pos:      resq 1   ; +16
-    .match_len:      resq 1   ; +24
-    .prices:         resq 1   ; +32
-    .cost_base:      resq 1   ; +40 (in/out accumulated renormalized base cost)
-    .pos_start:      resd 1   ; +48 (inclusive start position)
-    .pos_end:        resd 1   ; +52 (exclusive end position)
-    .match_idx:      resd 1   ; +56 (in/out match index)
-    ._pad:           resd 1   ; +60
-    .dp:             resd 32  ; +64 (in/out Modulo-2 interleaved DP window, 128 B)
-    .best_len:       resq 1   ; +192 (out: best_len_raw[pos_end - pos_start])
+    .matches:        resq 1   ; +8  (cur at +0, pos at +OUT_STRIDE, len at +2*OUT_STRIDE)
+    .prices:         resq 1   ; +16
+    .cost_base:      resq 1   ; +24 (in/out accumulated renormalized base cost)
+    .pos_start:      resd 1   ; +32 (inclusive start position)
+    .pos_end:        resd 1   ; +36 (exclusive end position)
+    .match_idx:      resd 1   ; +40 (in/out match index)
+    ._pad:           resd 1   ; +44
+    .dp:             resd 32  ; +48 (in/out Modulo-2 interleaved DP window, 128 B)
+    .best_len:       resq 1   ; +176 (out: best_len_raw[pos_end - pos_start])
 endstruc
 
-%if OptParserCtx_size != 200
-    %error "OptParserCtx_size mismatch with lib/asm/x64_abi.h (expected 200)"
+%if OptParserCtx_size != 184
+    %error "OptParserCtx_size mismatch with lib/asm/x64_abi.h (expected 184)"
 %endif
 
 ; =============================================================================
@@ -181,7 +181,7 @@ endstruc
 %define OPT_ZSTD_MAX_LEN        34
 %define OPT_ZSTD_MAX_LL         128
 
-; Fixed 4-alphabet RFC 8878 price tables for Zstd optimal parser (2336 bytes).
+; Fixed 4-alphabet RFC 8878 price tables + inverted length masks for Zstd optimal parser (3712 bytes).
 struc OptParserZstdPrices
     .of_prices_lz:   resw 64   ; +0    (128 B: indexed by lzcnt64(dist + 3))
     .lit_prices:     resd 256  ; +128  (1024 B: lit_price << 5)
@@ -189,36 +189,35 @@ struc OptParserZstdPrices
     .ll_prices:      resd 129  ; +1280 (516 B: ll_price(k) << 5, k = 0..128)
     .diff_ll:        resd 129  ; +1796 (516 B: signed ll_prices[k+1] - ll_prices[k], [128] = 0)
     ._pad:           resd 6    ; +2312 (24 B: pad to 32-byte multiple)
+    .inv_m:          resw 688  ; +2336 (1376 B: inv_m[-8..34], row 0 at +2592)
 endstruc
 
-%if OptParserZstdPrices_size != 2336
-    %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 2336)"
+%if OptParserZstdPrices_size != 3712
+    %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 3712)"
 %endif
 
-; Streaming context struct for 2-state AVX2 Zstd optimal parser (240 bytes).
+; Streaming context struct for 2-state AVX2 Zstd optimal parser (224 bytes).
 struc OptParserZstdCtx
     .src:            resq 1    ; +0
-    .match_cur:      resq 1    ; +8
-    .match_pos:      resq 1    ; +16
-    .match_len:      resq 1    ; +24
-    .prices:         resq 1    ; +32
-    .cost_base:      resq 1    ; +40  (in/out accumulated renormalized base cost)
-    .pos_start:      resd 1    ; +48  (inclusive start position)
-    .pos_end:        resd 1    ; +52  (exclusive end position)
-    .match_idx:      resd 1    ; +56  (in/out match index)
-    .dp_M_cur:       resd 1    ; +60  (in/out dp_M[pos])
-    .dp_M_p1:        resd 1    ; +64  (in/out dp_M[pos + 1])
-    .dp_L:           resd 1    ; +68  (in/out dp_L[pos], incl. ll_prices[litlen])
-    .litlen:         resd 1    ; +72  (in/out literal run length in [0..128])
-    .short_max_dist: resd 1    ; +76  (s3 only: max allowed short-match dist)
-    .dp:             resd 32   ; +80  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
-    .best_flags:     resq 1    ; +208 (out: best_flags[pos_end - pos_start])
-    .ht3:            resq 1    ; +216 (s3 only: (1 << (32 - ht3_shift))-entry uint32_t table storing pos + 1)
-    .short_dist:     resq 1    ; +224 (s3 only: out short_dist[pos_end - pos_start])
-    .ht3_shift:      resd 1    ; +232 (s3 only: 32 - ht3_bits in [8..31])
-    ._pad:           resd 1    ; +236
+    .matches:        resq 1    ; +8   (cur at +0, pos at +OUT_STRIDE, len at +2*OUT_STRIDE)
+    .prices:         resq 1    ; +16
+    .cost_base:      resq 1    ; +24  (in/out accumulated renormalized base cost)
+    .pos_start:      resd 1    ; +32  (inclusive start position)
+    .pos_end:        resd 1    ; +36  (exclusive end position)
+    .match_idx:      resd 1    ; +40  (in/out match index)
+    .dp_M_cur:       resd 1    ; +44  (in/out dp_M[pos])
+    .dp_M_p1:        resd 1    ; +48  (in/out dp_M[pos + 1])
+    .dp_L:           resd 1    ; +52  (in/out dp_L[pos], incl. ll_prices[litlen])
+    .litlen:         resd 1    ; +56  (in/out literal run length in [0..128])
+    .short_max_dist: resd 1    ; +60  (s3 only: max allowed short-match dist)
+    .dp:             resd 32   ; +64  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
+    .best_flags:     resq 1    ; +192 (out: best_flags[pos_end - pos_start])
+    .ht3:            resq 1    ; +200 (s3 only: (1 << (32 - ht3_shift))-entry uint32_t table storing pos + 1)
+    .short_dist:     resq 1    ; +208 (s3 only: out short_dist[pos_end - pos_start])
+    .ht3_shift:      resd 1    ; +216 (s3 only: 32 - ht3_bits in [8..31])
+    ._pad:           resd 1    ; +220
 endstruc
 
-%if OptParserZstdCtx_size != 240
-    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 240)"
+%if OptParserZstdCtx_size != 224
+    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 224)"
 %endif

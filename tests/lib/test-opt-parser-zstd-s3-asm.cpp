@@ -8,7 +8,7 @@
 //   - test_short_match_lengths_and_hash3 : exact LCP 0..8, 9..16 clamp to 8, 3-byte hash collisions (incl. ht3_bits=1)
 //   - test_short_max_dist_boundaries     : short_max_dist {0, 1, 8, 65535, 0x7FFFFFFF, 0x80000000}, mp1=0/1
 //   - test_pass2_competition_and_slow    : short vs 0/1/3/4/6 Pass 2 matches (.slow), non-monotonic of_prices, ht3_bits=10
-//   - test_streaming_and_virtual_base    : 4096-pos renorm streaming (ht3_bits=1/10/14), persistent ht3, 2/4 GiB wrap & UINT32_MAX-1
+//   - test_streaming_and_virtual_base    : 4096-pos renorm streaming (ht3_bits=1/10/14), OUT_STRIDE limits, persistent ht3, 2/4 GiB wrap & UINT32_MAX-1
 //   - test_guard_pages                   : hardware guard pages before buf[0], at pos_end + 7, and flush after 8 B ht3 (ht3_bits=1)
 //   - test_random_fuzz                   : randomized differential fuzzing across ht3_bits {1..18} (incl. chunked splits) vs exact & u64
 //   - test_e2e_pass1_pass2_s3_roundtrip  : Pass 1 (N=5) + Pass 2 + s3 Pass 3 (ht3_bits=1/14/16) + traceback + adaptive Pass 4 + libzstd
@@ -107,6 +107,87 @@ struct MatchArrays {
     }
 };
 
+static constexpr size_t kMaxBatchMatches = BULATLZ_OUT_STRIDE_U32 - BULATLZ_OPT_PARSER_SENTINEL_PAD;
+
+struct StridedMatchBuf {
+    std::vector<uint32_t> data;
+    StridedMatchBuf() : data(3u * BULATLZ_OUT_STRIDE_U32, 0u) {}
+    uint32_t*       ptr() noexcept { return data.data(); }
+    const uint32_t* ptr() const noexcept { return data.data(); }
+    void pack(const MatchArrays& ma, size_t off, size_t cnt, size_t sentinel_pad = BULATLZ_OPT_PARSER_SENTINEL_PAD) {
+        assert(cnt + sentinel_pad <= BULATLZ_OUT_STRIDE_U32);
+        uint32_t* const cur = data.data();
+        uint32_t* const pos = cur + BULATLZ_OUT_STRIDE_U32;
+        uint32_t* const len = cur + 2u * BULATLZ_OUT_STRIDE_U32;
+        if (cnt > 0u) {
+            std::memcpy(cur, ma.cur.data() + off, cnt * sizeof(uint32_t));
+            std::memcpy(pos, ma.pos.data() + off, cnt * sizeof(uint32_t));
+            std::memcpy(len, ma.len.data() + off, cnt * sizeof(uint32_t));
+        }
+        for (size_t i = 0u; i < sentinel_pad; ++i) {
+            cur[cnt + i] = std::numeric_limits<uint32_t>::max();
+            pos[cnt + i] = std::numeric_limits<uint32_t>::max() - 1u;
+            len[cnt + i] = 0u;
+        }
+    }
+};
+
+struct StridedBatch { uint32_t pos_start = 0u, pos_end = 0u; size_t nmatches = 0u; StridedMatchBuf buf; };
+
+static std::vector<StridedBatch> build_strided_batches(uint32_t start, uint32_t end, const MatchArrays& ma, size_t nv) {
+    std::vector<StridedBatch> batches;
+    size_t mi = 0u;
+    while (mi < nv && ma.cur[mi] < start) { ++mi; }
+    if (start >= end || (nv - mi) <= kMaxBatchMatches) {
+        StridedBatch b; b.pos_start = start; b.pos_end = end; b.nmatches = std::min(nv - mi, kMaxBatchMatches);
+        b.buf.pack(ma, mi, b.nmatches); batches.push_back(std::move(b));
+        return batches;
+    }
+    size_t mi_end = mi;
+    while (mi_end < nv && ma.cur[mi_end] < end) { ++mi_end; }
+    for (uint32_t pos = start; pos < end;) {
+        StridedBatch b; b.pos_start = pos;
+        if ((mi_end - mi) <= kMaxBatchMatches) {
+            b.pos_end = end; b.nmatches = std::min(nv - mi, kMaxBatchMatches);
+            b.buf.pack(ma, mi, b.nmatches); mi = mi_end; pos = end;
+        } else {
+            size_t cut = mi + kMaxBatchMatches;
+            const uint32_t cut_pos = ma.cur[cut];
+            while (cut > mi && ma.cur[cut - 1u] >= cut_pos) { --cut; }
+            assert(cut_pos > pos && cut > mi);
+            b.pos_end = cut_pos; b.nmatches = cut - mi; b.buf.pack(ma, mi, b.nmatches);
+            mi = cut; pos = cut_pos;
+        }
+        batches.push_back(std::move(b));
+    }
+    return batches;
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint64_t call_kernel_checked(bulatlz_opt_parser_zstd_kernel_fn fn, bulatlz_opt_parser_zstd_ctx* ctx) noexcept {
+    volatile uint64_t k[8] = {
+        0x1122334455667788ULL, 0x2233445566778899ULL,
+        0x33445566778899AAULL, 0x445566778899AABBULL,
+        0x5566778899AABBCCULL, 0x66778899AABBCCDDULL,
+        0x778899AABBCCDDEEULL, 0x8899AABBCCDDEEFFULL,
+    };
+    const uint64_t a0 = k[0], a1 = k[1], a2 = k[2], a3 = k[3];
+    const uint64_t a4 = k[4], a5 = k[5], a6 = k[6], a7 = k[7];
+    const uint64_t res = fn(ctx);
+    const uint64_t diff = (a0 ^ k[0]) | (a1 ^ k[1]) | (a2 ^ k[2]) | (a3 ^ k[3])
+                        | (a4 ^ k[4]) | (a5 ^ k[5]) | (a6 ^ k[6]) | (a7 ^ k[7]);
+    if (diff != 0u) {
+        std::fprintf(stderr, "[FAIL] callee-saved GPR clobber detected (diff=0x%llX)\n",
+                     static_cast<unsigned long long>(diff));
+        std::abort();
+    }
+    return res;
+}
+
 static inline const uint8_t* virt_ptr(const uint8_t* base, uint32_t off) noexcept {
     return reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(base) + static_cast<uintptr_t>(off));
 }
@@ -120,13 +201,13 @@ static inline uint32_t hash3_bytes(uint8_t b0, uint8_t b1, uint8_t b2,
                                    uint32_t ht3_shift = bulatlz_opt_zstd_ht3_shift(BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS)) noexcept {
     return hash3_u32(static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) | (static_cast<uint32_t>(b2) << 16), ht3_shift);
 }
-static bulatlz_opt_parser_zstd_ctx make_s3_ctx(const uint8_t* src, const MatchArrays& ma,
+static bulatlz_opt_parser_zstd_ctx make_s3_ctx(const uint8_t* src, const uint32_t* matches,
                                                const bulatlz_opt_parser_zstd_prices& prices,
                                                uint32_t start, uint32_t end, uint32_t short_max_dist,
                                                uint8_t* flags, uint32_t* ht3, uint32_t* sd,
                                                uint32_t ht3_bits = BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS) noexcept {
     bulatlz_opt_parser_zstd_ctx ctx{};
-    ctx.src = src; ctx.match_cur = ma.cur.data(); ctx.match_pos = ma.pos.data(); ctx.match_len = ma.len.data();
+    ctx.src = src; ctx.matches = matches;
     ctx.prices = &prices; ctx.pos_start = start; ctx.pos_end = end; ctx.short_max_dist = short_max_dist;
     ctx.best_flags = flags; ctx.ht3 = ht3; ctx.short_dist = sd;
     ctx.ht3_shift = bulatlz_opt_zstd_ht3_shift(ht3_bits);
@@ -155,6 +236,9 @@ static uint64_t opt_parser_zstd_s3_ref_exact(bulatlz_opt_parser_zstd_ctx* ctx) n
         lin_dp[o] = ctx->dp[bulatlz_opt_parser_dp_slot(o)];
         lin_ml[o] = ctx->prices->ml_packed[bulatlz_opt_parser_dp_slot(o)];
     }
+    const uint32_t* const match_cur = ctx->matches;
+    const uint32_t* const match_pos = ctx->matches + BULATLZ_OUT_STRIDE_U32;
+    const uint32_t* const match_len = ctx->matches + 2u * BULATLZ_OUT_STRIDE_U32;
     uint32_t idx = ctx->match_idx, pos = ctx->pos_start, end = ctx->pos_end;
     uint32_t dp_M_cur = ctx->dp_M_cur, dp_M_p1 = ctx->dp_M_p1, dp_L = ctx->dp_L, litlen = ctx->litlen;
     while (pos < end) {
@@ -162,9 +246,9 @@ static uint64_t opt_parser_zstd_s3_ref_exact(bulatlz_opt_parser_zstd_ctx* ctx) n
         for (; pos < cend; ++pos) {
             uint16_t d16[32];
             std::fill_n(d16, 32u, uint16_t{0xFFFFu});
-            while (ctx->match_cur[idx] == pos) {
-                const uint16_t of16 = ctx->prices->of_prices_lz[bulatlz_zstd_of_lz_index(pos - ctx->match_pos[idx])];
-                const uint32_t mlen = std::min<uint32_t>(ctx->match_len[idx], BULATLZ_OPT_ZSTD_MAX_LEN);
+            while (match_cur[idx] == pos) {
+                const uint16_t of16 = ctx->prices->of_prices_lz[bulatlz_zstd_of_lz_index(pos - match_pos[idx])];
+                const uint32_t mlen = std::min<uint32_t>(match_len[idx], BULATLZ_OPT_ZSTD_MAX_LEN);
                 for (uint32_t l = BULATLZ_OPT_ZSTD_MIN_LEN; l <= mlen; ++l) { d16[l - 3u] = std::min(d16[l - 3u], of16); }
                 ++idx;
             }
@@ -298,11 +382,21 @@ static void check_s3_case(const char* label, const uint8_t* src, uint32_t start,
                           uint32_t ht3_bits = BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS) {
     assert(init_ht3.size() == bulatlz_opt_zstd_ht3_entries(ht3_bits));
     const uint32_t n = (end > start) ? (end - start) : 0u;
+    const std::vector<StridedBatch> batches = build_strided_batches(start, end, ma, nv);
     std::vector<uint8_t>  ref_fl(n + 1u, 0xA5u);
     std::vector<uint32_t> ref_sd(n + 1u, 0xCAFEBABEu), ref_ht3 = init_ht3;
     bulatlz_opt_parser_zstd_ctx ref_ctx = make_s3_ctx(
-        src, ma, prices, start, end, short_max_dist, n ? ref_fl.data() : nullptr, ref_ht3.data(), n ? ref_sd.data() : nullptr, ht3_bits);
-    const uint64_t ref_cost = opt_parser_zstd_s3_ref_exact(&ref_ctx);
+        src, nullptr, prices, start, end, short_max_dist, nullptr, ref_ht3.data(), nullptr, ht3_bits);
+    uint64_t ref_cost = 0u;
+    for (const StridedBatch& b : batches) {
+        ref_ctx.matches    = b.buf.ptr();
+        ref_ctx.pos_start  = b.pos_start;
+        ref_ctx.pos_end    = b.pos_end;
+        ref_ctx.match_idx  = 0u;
+        ref_ctx.best_flags = n ? (ref_fl.data() + (b.pos_start - start)) : nullptr;
+        ref_ctx.short_dist = n ? (ref_sd.data() + (b.pos_start - start)) : nullptr;
+        ref_cost           = opt_parser_zstd_s3_ref_exact(&ref_ctx);
+    }
 
     if (check_u64) {
         MatchArrays plain{{ma.cur.begin(), ma.cur.begin() + static_cast<ptrdiff_t>(nv)},
@@ -320,8 +414,17 @@ static void check_s3_case(const char* label, const uint8_t* src, uint32_t start,
         std::vector<uint8_t>  fl(n + 1u, 0x5Au);
         std::vector<uint32_t> sd(n + 1u, 0xDEADBEEFu), ht3 = init_ht3;
         bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(
-            src, ma, prices, start, end, short_max_dist, n ? fl.data() : nullptr, ht3.data(), n ? sd.data() : nullptr, ht3_bits);
-        const uint64_t cost = ke.fn(&ctx);
+            src, nullptr, prices, start, end, short_max_dist, nullptr, ht3.data(), nullptr, ht3_bits);
+        uint64_t cost = 0u;
+        for (const StridedBatch& b : batches) {
+            ctx.matches    = b.buf.ptr();
+            ctx.pos_start  = b.pos_start;
+            ctx.pos_end    = b.pos_end;
+            ctx.match_idx  = 0u;
+            ctx.best_flags = n ? (fl.data() + (b.pos_start - start)) : nullptr;
+            ctx.short_dist = n ? (sd.data() + (b.pos_start - start)) : nullptr;
+            cost           = call_kernel_checked(ke.fn, &ctx);
+        }
         const bool fl_ok = !n || std::memcmp(fl.data(), ref_fl.data(), n) == 0;
         const bool sd_ok = !n || std::memcmp(sd.data(), ref_sd.data(), n * sizeof(uint32_t)) == 0;
         const bool ok    = cost == ref_cost && ctx.cost_base == ref_ctx.cost_base && ctx.match_idx == ref_ctx.match_idx
@@ -477,6 +580,7 @@ static void test_empty_and_sizes() {
     // Dynamic ht3_bits boundaries {1, 10, 14, 18, 24} (incl. odd tail n=17 & max 64 MiB high-bucket check)
     {
         MatchArrays ma; ma.push(20u, 10u, 10u); const size_t nv = ma.cur.size(); ma.append_sentinels();
+        StridedMatchBuf smb; smb.pack(ma, 0u, nv);
         for (uint32_t bits : {1u, 10u, 14u, 18u, 24u}) {
             const std::vector<uint32_t> eht(bulatlz_opt_zstd_ht3_entries(bits), 0u);
             char lbl[48];
@@ -486,8 +590,8 @@ static void test_empty_and_sizes() {
             check_s3_case(lbl, src.data(), 0u, 17u, ma, nv, prices, 65535u, eht, 3u, true, true, bits);
             if (bits == 24u) {
                 std::vector<uint8_t> fl(64u); std::vector<uint32_t> sd(64u), ht24(bulatlz_opt_zstd_ht3_entries(24u), 0u);
-                bulatlz_opt_parser_zstd_ctx c24 = make_s3_ctx(src.data(), ma, prices, 0u, 64u, 65535u, fl.data(), ht24.data(), sd.data(), 24u);
-                (void)bulatlz_asm_opt_parser_zstd_s3_k3_avx2(&c24);
+                bulatlz_opt_parser_zstd_ctx c24 = make_s3_ctx(src.data(), smb.ptr(), prices, 0u, 64u, 65535u, fl.data(), ht24.data(), sd.data(), 24u);
+                (void)call_kernel_checked(&bulatlz_asm_opt_parser_zstd_s3_k3_avx2, &c24);
                 bool hit_hi = false;
                 for (uint32_t i = 65536u; i < ht24.size(); ++i) { if (ht24[i] != 0u) { hit_hi = true; break; } }
                 assert(hit_hi);
@@ -497,10 +601,10 @@ static void test_empty_and_sizes() {
         // Pure k3..k5 ignore ht3_shift (even garbage 0xDEADBEEF with NULL ht3)
         for (const KernelEntry& ke : kPureKernels) {
             std::vector<uint8_t> fl0(64u, 0xAAu), fl1(64u, 0x55u);
-            bulatlz_opt_parser_zstd_ctx c0 = make_s3_ctx(src.data(), ma, prices, 0u, 64u, 0u, fl0.data(), nullptr, nullptr);
-            bulatlz_opt_parser_zstd_ctx c1 = make_s3_ctx(src.data(), ma, prices, 0u, 64u, 0u, fl1.data(), nullptr, nullptr);
+            bulatlz_opt_parser_zstd_ctx c0 = make_s3_ctx(src.data(), smb.ptr(), prices, 0u, 64u, 0u, fl0.data(), nullptr, nullptr);
+            bulatlz_opt_parser_zstd_ctx c1 = make_s3_ctx(src.data(), smb.ptr(), prices, 0u, 64u, 0u, fl1.data(), nullptr, nullptr);
             c0.ht3_shift = 0u; c1.ht3_shift = 0xDEADBEEFu;
-            assert(ke.fn(&c0) == ke.fn(&c1) && fl0 == fl1 && c1.ht3_shift == 0xDEADBEEFu
+            assert(call_kernel_checked(ke.fn, &c0) == call_kernel_checked(ke.fn, &c1) && fl0 == fl1 && c1.ht3_shift == 0xDEADBEEFu
                    && std::memcmp(c0.dp, c1.dp, sizeof(c0.dp)) == 0);
             ++g_pass;
         }
@@ -527,6 +631,7 @@ static void test_short_match_lengths_and_hash3() {
         std::vector<uint32_t> init_ht3(bulatlz_opt_zstd_ht3_entries(BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS), 0u);
         if (target_len < 3u) { init_ht3[hb] = pos_a + 1u; }
         MatchArrays ma; ma.append_sentinels();
+        StridedMatchBuf smb_empty; smb_empty.pack(ma, 0u, 0u);
         char lbl[48]; std::snprintf(lbl, sizeof(lbl), "s3_exact_lcp_%u", target_len);
         check_s3_case(lbl, src.data(), 0u, 80u, ma, 0u, prices, 65535u, init_ht3);
 
@@ -534,8 +639,8 @@ static void test_short_match_lengths_and_hash3() {
         std::vector<uint32_t> pht3(bulatlz_opt_zstd_ht3_entries(BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS), 0u);
         pht3[hb] = pos_a + 1u;
         uint8_t fl1 = 0u; uint32_t sd1 = 0u;
-        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(src.data(), ma, prices, pos_b, pos_b + 1u, 65535u, &fl1, pht3.data(), &sd1);
-        (void)bulatlz_asm_opt_parser_zstd_s3_k3_avx2(&ctx);
+        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(src.data(), smb_empty.ptr(), prices, pos_b, pos_b + 1u, 65535u, &fl1, pht3.data(), &sd1);
+        (void)call_kernel_checked(&bulatlz_asm_opt_parser_zstd_s3_k3_avx2, &ctx);
         assert(sd1 == pos_b - pos_a);
         const uint32_t exp_max = (target_len < 3u) ? 0u : std::min<uint32_t>(target_len, BULATLZ_OPT_ZSTD_SHORT_MAX_LEN);
         const uint32_t of_p = prices.of_prices_lz[bulatlz_zstd_of_lz_index(pos_b - pos_a)];
@@ -572,18 +677,19 @@ static void test_short_match_lengths_and_hash3() {
     src[30] = c0[0]; src[31] = c0[1]; src[32] = c0[2]; src[33] = 0xAAu;
     src[40] = c1[0]; src[41] = c1[1]; src[42] = c1[2]; src[43] = 0x55u;
     MatchArrays ma; ma.append_sentinels();
+    StridedMatchBuf smb_empty; smb_empty.pack(ma, 0u, 0u);
     const std::vector<uint32_t> empty_ht3(bulatlz_opt_zstd_ht3_entries(BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS), 0u);
     check_s3_case("s3_hash3_collisions", src.data(), 0u, 64u, ma, 0u, prices, 65535u, empty_ht3);
     std::vector<uint8_t> fl(64u); std::vector<uint32_t> sd(64u), ht3 = empty_ht3;
-    bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(src.data(), ma, prices, 0u, 64u, 65535u, fl.data(), ht3.data(), sd.data());
-    (void)bulatlz_asm_opt_parser_zstd_s3_k3_avx2(&ctx);
+    bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(src.data(), smb_empty.ptr(), prices, 0u, 64u, 65535u, fl.data(), ht3.data(), sd.data());
+    (void)call_kernel_checked(&bulatlz_asm_opt_parser_zstd_s3_k3_avx2, &ctx);
     assert(sd[20] == 10u && sd[30] == 10u && sd[40] == 10u && ht3[th] == 41u);
     // 1-bit ht3 (ht3_bits=1, ht3_shift=31): both buckets {0, 1} populated under maximal collision pressure
     const std::vector<uint32_t> empty_ht3_1(2u, 0u);
     check_s3_case("s3_hash3_bits1", src.data(), 0u, 64u, ma, 0u, prices, 65535u, empty_ht3_1, 3u, true, true, 1u);
     std::vector<uint32_t> ht1 = empty_ht3_1;
-    bulatlz_opt_parser_zstd_ctx ctx1 = make_s3_ctx(src.data(), ma, prices, 0u, 64u, 65535u, fl.data(), ht1.data(), sd.data(), 1u);
-    (void)bulatlz_asm_opt_parser_zstd_s3_k3_avx2(&ctx1);
+    bulatlz_opt_parser_zstd_ctx ctx1 = make_s3_ctx(src.data(), smb_empty.ptr(), prices, 0u, 64u, 65535u, fl.data(), ht1.data(), sd.data(), 1u);
+    (void)call_kernel_checked(&bulatlz_asm_opt_parser_zstd_s3_k3_avx2, &ctx1);
     assert(ht1[0] != 0u && ht1[1] != 0u);
     ++g_pass;
 }
@@ -593,6 +699,7 @@ static void test_short_max_dist_boundaries() {
     bulatlz_opt_parser_zstd_prices prices{};
     bulatlz_init_zstd_default_prices(&prices, 3u, 256u);
     MatchArrays ma; ma.append_sentinels();
+    StridedMatchBuf smb_empty; smb_empty.pack(ma, 0u, 0u);
     const uint32_t def_entries = bulatlz_opt_zstd_ht3_entries(BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS);
     const std::vector<uint32_t> empty_ht3(def_entries, 0u);
 
@@ -600,8 +707,8 @@ static void test_short_max_dist_boundaries() {
         std::vector<uint8_t> src(48u, static_cast<uint8_t>('A'));
         check_s3_case("s3_max_dist_0", src.data(), 0u, 32u, ma, 0u, prices, 0u, empty_ht3);
         std::vector<uint8_t> fl(32u); std::vector<uint32_t> sd(32u, 99u), ht3 = empty_ht3;
-        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(src.data(), ma, prices, 0u, 32u, 0u, fl.data(), ht3.data(), sd.data());
-        (void)bulatlz_asm_opt_parser_zstd_s3_k3_avx2(&ctx);
+        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(src.data(), smb_empty.ptr(), prices, 0u, 32u, 0u, fl.data(), ht3.data(), sd.data());
+        (void)call_kernel_checked(&bulatlz_asm_opt_parser_zstd_s3_k3_avx2, &ctx);
         for (uint32_t v : sd) { assert(v == 0u); }
         ++g_pass;
     }
@@ -639,8 +746,8 @@ static void test_short_max_dist_boundaries() {
         init_ht3[h_tag] = 1u;
         check_s3_case(tc.lbl, pair.lo, tc.pos, tc.pos + 1u, ma, 0u, prices, tc.max_d, init_ht3, 3u, true, false);
         uint8_t fl = 0u; uint32_t sd = 0xBADu; std::vector<uint32_t> ht3 = init_ht3;
-        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(pair.lo, ma, prices, tc.pos, tc.pos + 1u, tc.max_d, &fl, ht3.data(), &sd);
-        (void)bulatlz_asm_opt_parser_zstd_s3_k3_avx2(&ctx);
+        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(pair.lo, smb_empty.ptr(), prices, tc.pos, tc.pos + 1u, tc.max_d, &fl, ht3.data(), &sd);
+        (void)call_kernel_checked(&bulatlz_asm_opt_parser_zstd_s3_k3_avx2, &ctx);
         assert(sd == tc.exp_sd && ht3[h_tag] == tc.pos + 1u);
         ++g_pass;
     }
@@ -694,34 +801,60 @@ static void test_streaming_and_virtual_base() {
         MatchArrays ma;
         for (uint32_t p = 16u; p < N; ++p) {
             if ((rng.u32() & 7u) == 0u) {
-                for (uint32_t m = 0u, cnt = 1u + (rng.u32() % 6u); m < cnt; ++m) {
+                const uint32_t cnt = 1u + (rng.u32() % 5u);
+                if (ma.cur.size() + cnt > kMaxBatchMatches) { break; }
+                for (uint32_t m = 0u; m < cnt; ++m) {
                     ma.push(p, p - (1u + (rng.u32() % std::min<uint32_t>(p, 2048u))), 5u + (rng.u32() % 32u));
                 }
             }
         }
-        const size_t nv = ma.cur.size(); MatchArrays plain = ma; ma.append_sentinels();
+        const size_t nv = ma.cur.size();
+        assert(nv <= kMaxBatchMatches);
+        StridedMatchBuf smb; smb.pack(ma, 0u, nv);
         const uint32_t steps[] = {1u, 2u, 3u, 7u, 17u, 33u, 4095u, 4096u, 4097u};
         for (uint32_t ht3_bits : {1u, 10u, 14u}) {
             const std::vector<uint32_t> eht(bulatlz_opt_zstd_ht3_entries(ht3_bits), 0u);
-            const uint64_t u64 = opt_parser_zstd_s3_ref_u64(src.data(), 0u, N, plain, prices, 4096u, eht, 3u, ht3_bits);
+            const uint64_t u64 = opt_parser_zstd_s3_ref_u64(src.data(), 0u, N, ma, prices, 4096u, eht, 3u, ht3_bits);
             for (const KernelEntry& ke : kS3Kernels) {
                 std::vector<uint8_t> s_fl(N), c_fl(N);
                 std::vector<uint32_t> s_sd(N), c_sd(N), s_ht = eht, c_ht = eht;
-                bulatlz_opt_parser_zstd_ctx single = make_s3_ctx(src.data(), ma, prices, 0u, N, 4096u, s_fl.data(), s_ht.data(), s_sd.data(), ht3_bits);
-                const uint64_t sc = ke.fn(&single);
-                bulatlz_opt_parser_zstd_ctx stream = make_s3_ctx(src.data(), ma, prices, 0u, 0u, 4096u, nullptr, c_ht.data(), nullptr, ht3_bits);
+                bulatlz_opt_parser_zstd_ctx single = make_s3_ctx(src.data(), smb.ptr(), prices, 0u, N, 4096u, s_fl.data(), s_ht.data(), s_sd.data(), ht3_bits);
+                const uint64_t sc = call_kernel_checked(ke.fn, &single);
+                bulatlz_opt_parser_zstd_ctx stream = make_s3_ctx(src.data(), smb.ptr(), prices, 0u, 0u, 4096u, nullptr, c_ht.data(), nullptr, ht3_bits);
                 uint64_t cc = 0u;
                 for (uint32_t pos = 0u, si = 0u; pos < N;) {
                     const uint32_t nxt = std::min<uint32_t>(pos + steps[si++ % 9u], N);
                     stream.pos_start = pos; stream.pos_end = nxt;
                     stream.best_flags = c_fl.data() + pos; stream.short_dist = c_sd.data() + pos;
-                    cc = ke.fn(&stream); pos = nxt;
+                    cc = call_kernel_checked(ke.fn, &stream); pos = nxt;
                 }
                 assert(sc == u64 && cc == u64 && single.match_idx == nv && stream.match_idx == nv);
                 assert(single.cost_base == stream.cost_base && single.dp_M_cur == stream.dp_M_cur && single.dp_L == stream.dp_L);
                 assert(std::memcmp(single.dp, stream.dp, sizeof(single.dp)) == 0 && s_fl == c_fl && s_sd == c_sd && s_ht == c_ht);
                 ++g_pass;
             }
+        }
+        // Exact OUT_STRIDE capacity boundary: 4096-(K+1) valid matches + (K+1) sentinels flush against +16384B pos plane
+        for (const KernelEntry& ke : kS3Kernels) {
+            const size_t sentinel_pad = static_cast<size_t>(ke.K) + 1u;
+            const size_t max_valid    = BULATLZ_OUT_STRIDE_U32 - sentinel_pad;
+            constexpr uint32_t kCapN  = 4500u;
+            MatchArrays cap_ma;
+            for (size_t i = 0u; i < max_valid; ++i) {
+                const uint32_t p = 32u + static_cast<uint32_t>(i);
+                cap_ma.push(p, p - (1u + static_cast<uint32_t>(i % 31u)), 5u + static_cast<uint32_t>(i % 30u));
+            }
+            StridedMatchBuf cap_smb; cap_smb.pack(cap_ma, 0u, max_valid, sentinel_pad);
+            std::vector<uint8_t>  rfl(kCapN, 0xA5u), afl(kCapN, 0x5Au);
+            std::vector<uint32_t> rsd(kCapN), asd(kCapN), rht = empty_ht3, aht = empty_ht3;
+            bulatlz_opt_parser_zstd_ctx rctx = make_s3_ctx(src.data(), cap_smb.ptr(), prices, 0u, kCapN, 4096u, rfl.data(), rht.data(), rsd.data());
+            bulatlz_opt_parser_zstd_ctx actx = make_s3_ctx(src.data(), cap_smb.ptr(), prices, 0u, kCapN, 4096u, afl.data(), aht.data(), asd.data());
+            const uint64_t rc = opt_parser_zstd_s3_ref_exact(&rctx);
+            const uint64_t ac = call_kernel_checked(ke.fn, &actx);
+            const uint64_t uc = opt_parser_zstd_s3_ref_u64(src.data(), 0u, kCapN, cap_ma, prices, 4096u, empty_ht3);
+            assert(ac == rc && rc == uc && actx.match_idx == max_valid && afl == rfl && asd == rsd && aht == rht);
+            assert(std::memcmp(actx.dp, rctx.dp, sizeof(rctx.dp)) == 0);
+            ++g_pass;
         }
     }
     // 5b. Wrapped virtual src base near/crossing 2 GiB, near 4 GiB, and exact pos_end == UINT32_MAX - 1
@@ -738,15 +871,16 @@ static void test_streaming_and_virtual_base() {
                 const uint32_t d = 1u + (p % 4u);
                 ma0.push(p, p - d, 7u); ma1.push(wc.base + p, wc.base + p - d, 7u);
             }
-            ma0.append_sentinels(); ma1.append_sentinels();
+            StridedMatchBuf smb0, smb1;
+            smb0.pack(ma0, 0u, ma0.cur.size()); smb1.pack(ma1, 0u, ma1.cur.size());
             const uint8_t* const vsrc = reinterpret_cast<const uint8_t*>(
                 reinterpret_cast<uintptr_t>(raw.data()) - static_cast<uintptr_t>(wc.base));
             for (const KernelEntry& ke : kS3Kernels) {
                 std::vector<uint8_t> bf0(wc.n), bf1(wc.n);
                 std::vector<uint32_t> sd0(wc.n), sd1(wc.n), ht0 = empty_ht3, ht1 = empty_ht3;
-                bulatlz_opt_parser_zstd_ctx c0 = make_s3_ctx(raw.data(), ma0, prices, 0u, wc.n, 256u, bf0.data(), ht0.data(), sd0.data());
-                bulatlz_opt_parser_zstd_ctx c1 = make_s3_ctx(vsrc, ma1, prices, wc.base, wc.base + wc.n, 256u, bf1.data(), ht1.data(), sd1.data());
-                assert(ke.fn(&c0) == ke.fn(&c1) && bf0 == bf1 && sd0 == sd1 && c0.cost_base == c1.cost_base);
+                bulatlz_opt_parser_zstd_ctx c0 = make_s3_ctx(raw.data(), smb0.ptr(), prices, 0u, wc.n, 256u, bf0.data(), ht0.data(), sd0.data());
+                bulatlz_opt_parser_zstd_ctx c1 = make_s3_ctx(vsrc, smb1.ptr(), prices, wc.base, wc.base + wc.n, 256u, bf1.data(), ht1.data(), sd1.data());
+                assert(call_kernel_checked(ke.fn, &c0) == call_kernel_checked(ke.fn, &c1) && bf0 == bf1 && sd0 == sd1 && c0.cost_base == c1.cost_base);
                 for (size_t i = 0u; i < ht0.size(); ++i) {
                     assert(ht1[i] == (ht0[i] ? (ht0[i] + wc.base) : 0u));
                 }
@@ -793,11 +927,12 @@ static void test_guard_pages() {
     // 6d. 8-byte ht3 (ht3_bits=1, ht3_shift=31) flush against trailing guard page
     SandwichedGuardBuf ht3_guard(8u);
     uint32_t* const ht3_tail = reinterpret_cast<uint32_t*>(ht3_guard.tail_aligned(8u));
+    StridedMatchBuf smb_empty; smb_empty.pack(ma_empty, 0u, 0u);
     std::vector<uint8_t> fl(128u); std::vector<uint32_t> sd(128u);
     for (const KernelEntry& ke : kS3Kernels) {
         ht3_tail[0] = 0u; ht3_tail[1] = 0u;
-        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(head, ma_empty, prices, 0u, 128u, 65535u, fl.data(), ht3_tail, sd.data(), 1u);
-        (void)ke.fn(&ctx);
+        bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(head, smb_empty.ptr(), prices, 0u, 128u, 65535u, fl.data(), ht3_tail, sd.data(), 1u);
+        (void)call_kernel_checked(ke.fn, &ctx);
         assert(ht3_tail[0] != 0u && ht3_tail[1] != 0u);
         ++g_pass;
     }
@@ -838,17 +973,19 @@ static void test_random_fuzz() {
         char lbl[48]; std::snprintf(lbl, sizeof(lbl), "s3_fuzz_t%u_b%u_n=%u", trial, ht3_bits, n);
         check_s3_case(lbl, src.data(), 0u, n, ma, nv, prices, max_d, empty_ht3, min_l, true, nv == 0u, ht3_bits);
         if ((trial & 3u) == 0u && n >= 4u) {
+            assert(nv <= kMaxBatchMatches);
+            StridedMatchBuf smb; smb.pack(ma, 0u, nv);
             const KernelEntry& ke = kS3Kernels[trial % 3u];
             std::vector<uint8_t> fl0(n), fl1(n);
             std::vector<uint32_t> sd0(n), sd1(n), ht0 = empty_ht3, ht1 = empty_ht3;
-            bulatlz_opt_parser_zstd_ctx c0 = make_s3_ctx(src.data(), ma, prices, 0u, n, max_d, fl0.data(), ht0.data(), sd0.data(), ht3_bits);
-            const uint64_t r0 = ke.fn(&c0);
-            bulatlz_opt_parser_zstd_ctx c1 = make_s3_ctx(src.data(), ma, prices, 0u, 0u, max_d, nullptr, ht1.data(), nullptr, ht3_bits);
+            bulatlz_opt_parser_zstd_ctx c0 = make_s3_ctx(src.data(), smb.ptr(), prices, 0u, n, max_d, fl0.data(), ht0.data(), sd0.data(), ht3_bits);
+            const uint64_t r0 = call_kernel_checked(ke.fn, &c0);
+            bulatlz_opt_parser_zstd_ctx c1 = make_s3_ctx(src.data(), smb.ptr(), prices, 0u, 0u, max_d, nullptr, ht1.data(), nullptr, ht3_bits);
             uint64_t r1 = 0u;
             for (uint32_t pos = 0u; pos < n;) {
                 const uint32_t nxt = std::min<uint32_t>(pos + 1u + (rng.u32() % 23u), n);
                 c1.pos_start = pos; c1.pos_end = nxt; c1.best_flags = fl1.data() + pos; c1.short_dist = sd1.data() + pos;
-                r1 = ke.fn(&c1); pos = nxt;
+                r1 = call_kernel_checked(ke.fn, &c1); pos = nxt;
             }
             assert(r0 == r1 && fl0 == fl1 && sd0 == sd1 && ht0 == ht1);
             ++g_pass;
@@ -922,7 +1059,7 @@ static void test_e2e_pass1_pass2_s3_roundtrip() {
         uint32_t *oc = matches.u32(), *om = oc + BULATLZ_OUT_STRIDE_U32, *ol = oc + 2u * BULATLZ_OUT_STRIDE_U32;
         std::vector<uint32_t> ht3(use_s3 ? bulatlz_opt_zstd_ht3_entries(ht3_bits) : 1u, 0u), sd(kBlk, 0u);
         bulatlz_opt_parser_zstd_ctx c3{};
-        c3.src = buf.data(); c3.match_cur = oc; c3.match_pos = om; c3.match_len = ol;
+        c3.src = buf.data(); c3.matches = matches.u32();
         c3.prices = &prices; c3.short_max_dist = kDict - 1u; c3.ht3 = use_s3 ? ht3.data() : nullptr;
         c3.ht3_shift = use_s3 ? bulatlz_opt_zstd_ht3_shift(ht3_bits) : 0u;
         bulatlz_reset_opt_parser_zstd_block(&c3);
@@ -1030,19 +1167,29 @@ static void run_bench(const char* file_path) {
             ma.push(out.u32()[i], out.u32()[BULATLZ_OUT_STRIDE_U32 + i], out.u32()[2u * BULATLZ_OUT_STRIDE_U32 + i]);
         }
     }
-    const size_t nmatches = ma.cur.size(); ma.append_sentinels();
+    const size_t nmatches = ma.cur.size();
+    const std::vector<StridedBatch> batches = build_strided_batches(0u, N, ma, nmatches);
     bulatlz_opt_parser_zstd_prices pp{}, ps3{};
     bulatlz_init_zstd_default_prices(&pp, 5u, 256u); bulatlz_init_zstd_default_prices(&ps3, 3u, 256u);
     std::vector<uint8_t> flags(N + 1u); std::vector<uint32_t> sd(N + 1u), ht3(bulatlz_opt_zstd_ht3_entries(BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS), 0u);
     const uint32_t iters = (N <= kDefN) ? 16u : 4u;
-    std::printf("A/B Zstd Pass 3 microbench (%u B, %zu Pass2 N=5 matches, %u iters):\n", N, nmatches, iters);
+    std::printf("A/B Zstd Pass 3 microbench (%u B, %zu Pass2 N=5 matches, %zu batches, %u iters):\n",
+                N, nmatches, batches.size(), iters);
     auto bench_one = [&](const KernelEntry& ke, bool s3) -> uint64_t {
         uint64_t last = 0u;
         auto once = [&]() {
             if (s3) { std::memset(ht3.data(), 0, ht3.size() * sizeof(uint32_t)); }
             bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(
-                buf.data(), ma, s3 ? ps3 : pp, 0u, N, kDict - 1u, flags.data(), s3 ? ht3.data() : nullptr, s3 ? sd.data() : nullptr);
-            last = ke.fn(&ctx);
+                buf.data(), nullptr, s3 ? ps3 : pp, 0u, 0u, kDict - 1u, nullptr, s3 ? ht3.data() : nullptr, nullptr);
+            for (const StridedBatch& b : batches) {
+                ctx.matches    = b.buf.ptr();
+                ctx.pos_start  = b.pos_start;
+                ctx.pos_end    = b.pos_end;
+                ctx.match_idx  = 0u;
+                ctx.best_flags = flags.data() + b.pos_start;
+                ctx.short_dist = s3 ? (sd.data() + b.pos_start) : nullptr;
+                last           = ke.fn(&ctx);
+            }
         };
         once();
         const auto t0 = std::chrono::steady_clock::now();

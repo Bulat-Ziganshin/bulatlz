@@ -91,6 +91,7 @@ void bulatlz_init_deflate_static_prices(bulatlz_opt_parser_prices* prices, uint3
         }
         prices->len_packed[bulatlz_opt_parser_dp_slot(k)] = packed;
     }
+    bulatlz_init_opt_parser_deflate_inv_m(prices);
 }
 
 void bulatlz_update_opt_parser_prices_from_huffman(bulatlz_opt_parser_prices* prices,
@@ -128,6 +129,7 @@ void bulatlz_update_opt_parser_prices_from_huffman(bulatlz_opt_parser_prices* pr
         }
         prices->len_packed[bulatlz_opt_parser_dp_slot(k)] = packed;
     }
+    bulatlz_init_opt_parser_deflate_inv_m(prices);
 }
 
 bool bulatlz_traceback_opt_parser_block(const uint8_t*                   best_len_raw,
@@ -346,10 +348,7 @@ static void deflate_init_parser(bulatlz_mf_workspace*          ws,
                                 const bulatlz_resolved_params* p,
                                 const bulatlz_chunk_plan*      plan,
                                 const bulatlz_mf_runner*       runner) {
-    bulatlz_deflate_pipeline* const pipe      = (bulatlz_deflate_pipeline*)codec_pipe;
-    const uint32_t* const           out_cur   = bulatlz_aligned_buf_u32(&ws->matches);
-    const uint32_t* const           out_match = out_cur + BULATLZ_OUT_STRIDE_U32;
-    const uint32_t* const           out_len   = out_cur + 2u * BULATLZ_OUT_STRIDE_U32;
+    bulatlz_deflate_pipeline* const pipe = (bulatlz_deflate_pipeline*)codec_pipe;
     (void)plan;
 
     pipe->p3_fn = (p->parser_k == 3u)
@@ -358,11 +357,9 @@ static void deflate_init_parser(bulatlz_mf_workspace*          ws,
                              ? &bulatlz_asm_opt_parser_deflate_k4_avx2
                              : &bulatlz_asm_opt_parser_deflate_k5_avx2);
     memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
-    pipe->parser_ctx.src       = (const uint8_t*)runner->src_virt_base;
-    pipe->parser_ctx.match_cur = out_cur;
-    pipe->parser_ctx.match_pos = out_match;
-    pipe->parser_ctx.match_len = out_len;
-    pipe->parser_ctx.prices    = &pipe->parser_prices;
+    pipe->parser_ctx.src     = (const uint8_t*)runner->src_virt_base;
+    pipe->parser_ctx.matches = bulatlz_aligned_buf_u32(&ws->matches);
+    pipe->parser_ctx.prices  = &pipe->parser_prices;
     bulatlz_reset_opt_parser_block(&pipe->parser_ctx);
 }
 

@@ -240,6 +240,7 @@ void bulatlz_zstd_adaptive_price_rebuild(bulatlz_zstd_adaptive_price_state* st,
     }
     prices->of_prices_lz[62u] = of_code_prices[2u];
     prices->of_prices_lz[63u] = of_code_prices[2u];
+    bulatlz_init_opt_parser_zstd_inv_m(prices);
 
     /* 5. Decay integer frequencies by 2 (exact round-half-up equivalent of freq_divisor = 2.0) */
     for (b = 0u; b < 256u; ++b) {
@@ -653,7 +654,10 @@ static uint64_t zstd_opt_parser_s3_tail_c(bulatlz_opt_parser_zstd_ctx* ctx,
                                           const uint8_t*               real_buf,
                                           uint32_t                     buf_logical_start,
                                           uint32_t                     logical_end) {
-    const bulatlz_opt_parser_zstd_prices* const prices = ctx->prices;
+    const bulatlz_opt_parser_zstd_prices* const prices    = ctx->prices;
+    const uint32_t* const                       match_cur = ctx->matches;
+    const uint32_t* const                       match_pos = ctx->matches + BULATLZ_OUT_STRIDE_U32;
+    const uint32_t* const                       match_len = ctx->matches + 2u * BULATLZ_OUT_STRIDE_U32;
     uint32_t                                    dp_lin[32];
     uint32_t                                    dp_M_cur;
     uint32_t                                    dp_M_p1;
@@ -688,13 +692,13 @@ static uint64_t zstd_opt_parser_s3_tail_c(bulatlz_opt_parser_zstd_ctx* ctx,
             d16[k] = 0xFFFFu;
         }
 
-        while (ctx->match_cur[m_idx] == pos) {
-            uint32_t mlen = ctx->match_len[m_idx];
+        while (match_cur[m_idx] == pos) {
+            uint32_t mlen = match_len[m_idx];
             if (mlen > BULATLZ_OPT_ZSTD_MAX_LEN) {
                 mlen = BULATLZ_OPT_ZSTD_MAX_LEN;
             }
             if (mlen >= BULATLZ_OPT_ZSTD_MIN_LEN) {
-                const uint32_t dist = pos - ctx->match_pos[m_idx];
+                const uint32_t dist = pos - match_pos[m_idx];
                 const uint16_t of_p = prices->of_prices_lz[bulatlz_zstd_of_lz_index(dist)];
                 for (k = 0u; k <= mlen - BULATLZ_OPT_ZSTD_MIN_LEN; ++k) {
                     if (of_p < d16[k]) {
@@ -826,10 +830,8 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
                              const bulatlz_resolved_params* p,
                              const bulatlz_chunk_plan*      plan,
                              const bulatlz_mf_runner*       runner) {
-    bulatlz_zstd_pipeline* const pipe      = (bulatlz_zstd_pipeline*)codec_pipe;
-    const uint32_t* const        out_cur   = bulatlz_aligned_buf_u32(&ws->matches);
-    const uint32_t* const        out_match = out_cur + BULATLZ_OUT_STRIDE_U32;
-    const uint32_t* const        out_len   = out_cur + 2u * BULATLZ_OUT_STRIDE_U32;
+    bulatlz_zstd_pipeline* const pipe    = (bulatlz_zstd_pipeline*)codec_pipe;
+    const uint32_t* const        matches = bulatlz_aligned_buf_u32(&ws->matches);
 
     pipe->use_s3 = zstd_use_s3(p);
 
@@ -840,11 +842,9 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
                                  ? &bulatlz_asm_opt_parser_zstd_k4_avx2
                                  : &bulatlz_asm_opt_parser_zstd_k5_avx2);
         memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
-        pipe->parser_ctx.src       = (const uint8_t*)runner->src_virt_base;
-        pipe->parser_ctx.match_cur = out_cur;
-        pipe->parser_ctx.match_pos = out_match;
-        pipe->parser_ctx.match_len = out_len;
-        pipe->parser_ctx.prices    = &pipe->parser_prices;
+        pipe->parser_ctx.src     = (const uint8_t*)runner->src_virt_base;
+        pipe->parser_ctx.matches = matches;
+        pipe->parser_ctx.prices  = &pipe->parser_prices;
         bulatlz_reset_opt_parser_zstd_block(&pipe->parser_ctx);
         return;
     }
@@ -915,9 +915,7 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
                                  : &bulatlz_asm_opt_parser_zstd_s3_k5_avx2);
         memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
         pipe->parser_ctx.src            = (const uint8_t*)runner->src_virt_base;
-        pipe->parser_ctx.match_cur      = out_cur;
-        pipe->parser_ctx.match_pos      = out_match;
-        pipe->parser_ctx.match_len      = out_len;
+        pipe->parser_ctx.matches        = matches;
         pipe->parser_ctx.prices         = &pipe->parser_prices;
         pipe->parser_ctx.short_max_dist = (p->dict_size > 1u) ? (p->dict_size - 1u) : 0u;
         pipe->parser_ctx.ht3            = ht3;

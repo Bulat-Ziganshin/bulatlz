@@ -1755,20 +1755,17 @@ bool run_verification_suite() {
                                     ? (BULATLZ_OPT_PARSER_INVALID_LEN_PACKED | (len - 1u))
                                     : (((7u * 256u) << 5) | (len - 1u));
                         }
+                        bulatlz_init_opt_parser_deflate_inv_m(&dprices);
                         std::vector<uint8_t> bl_ref(1024u, 0u), bl_v(1024u, 0u);
                         bulatlz_opt_parser_ctx dcr{}, dcv{};
-                        dcr.src = raw_slice.data(); dcr.match_cur = out_ref.u32();
-                        dcr.match_pos = out_ref.u32() + BULATLZ_OUT_STRIDE_U32;
-                        dcr.match_len = out_ref.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        dcr.src = raw_slice.data(); dcr.matches = out_ref.u32();
                         dcr.prices = &dprices; dcr.pos_start = 2048u; dcr.pos_end = 3072u;
                         dcr.best_len = bl_ref.data();
                         for (uint32_t i = 1u; i < 32u; ++i) { dcr.dp[i] = BULATLZ_OPT_PARSER_INF32; }
 
                         dcv = dcr;
                         dcv.src = reinterpret_cast<const uint8_t*>(virt_addr);
-                        dcv.match_cur = out_v.u32();
-                        dcv.match_pos = out_v.u32() + BULATLZ_OUT_STRIDE_U32;
-                        dcv.match_len = out_v.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        dcv.matches = out_v.u32();
                         dcv.pos_start = base_off + 2048u; dcv.pos_end = base_off + 3072u;
                         dcv.best_len = bl_v.data();
 
@@ -1791,11 +1788,10 @@ bool run_verification_suite() {
                             zprices.diff_ll[k] = static_cast<int32_t>(zprices.ll_prices[k + 1u]) -
                                                  static_cast<int32_t>(zprices.ll_prices[k]);
                         }
+                        bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1024u, 0u), bf_v(1024u, 0u);
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
-                        zcr.src = raw_slice.data(); zcr.match_cur = out_ref.u32();
-                        zcr.match_pos = out_ref.u32() + BULATLZ_OUT_STRIDE_U32;
-                        zcr.match_len = out_ref.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        zcr.src = raw_slice.data(); zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 2048u; zcr.pos_end = 3072u;
                         zcr.dp_M_p1 = BULATLZ_OPT_ZSTD_INF_STATE; zcr.dp_L = BULATLZ_OPT_ZSTD_INF_STATE;
                         zcr.dp[0] = BULATLZ_OPT_ZSTD_INF_STATE;
@@ -1804,9 +1800,7 @@ bool run_verification_suite() {
 
                         zcv = zcr;
                         zcv.src = reinterpret_cast<const uint8_t*>(virt_addr);
-                        zcv.match_cur = out_v.u32();
-                        zcv.match_pos = out_v.u32() + BULATLZ_OUT_STRIDE_U32;
-                        zcv.match_len = out_v.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        zcv.matches = out_v.u32();
                         zcv.pos_start = base_off + 2048u; zcv.pos_end = base_off + 3072u;
                         zcv.best_flags = bf_v.data();
 
@@ -1935,20 +1929,17 @@ bool run_verification_suite() {
                                 (len < 5u) ? (BULATLZ_OPT_PARSER_INVALID_LEN_PACKED | (len - 1u))
                                            : (((7u * 256u) << 5) | (len - 1u));
                         }
+                        bulatlz_init_opt_parser_deflate_inv_m(&dprices);
                         std::vector<uint8_t> bl_ref(1536u, 0u), bl_v(1536u, 0u);
                         bulatlz_opt_parser_ctx dcr{}, dcv{};
-                        dcr.src = low_mem; dcr.match_cur = out_ref.u32();
-                        dcr.match_pos = out_ref.u32() + BULATLZ_OUT_STRIDE_U32;
-                        dcr.match_len = out_ref.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        dcr.src = low_mem; dcr.matches = out_ref.u32();
                         dcr.prices = &dprices; dcr.pos_start = 1024u; dcr.pos_end = 2560u;
                         dcr.best_len = bl_ref.data();
                         for (uint32_t i = 1u; i < 32u; ++i) { dcr.dp[i] = BULATLZ_OPT_PARSER_INF32; }
 
                         dcv = dcr;
                         dcv.src = nullptr;
-                        dcv.match_cur = out_v.u32();
-                        dcv.match_pos = out_v.u32() + BULATLZ_OUT_STRIDE_U32;
-                        dcv.match_len = out_v.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        dcv.matches = out_v.u32();
                         dcv.pos_start = low_pos + 1024u; dcv.pos_end = low_pos + 2560u;
                         dcv.best_len = bl_v.data();
 
@@ -1969,11 +1960,10 @@ bool run_verification_suite() {
                             zprices.diff_ll[k] = static_cast<int32_t>(zprices.ll_prices[k + 1u]) -
                                                  static_cast<int32_t>(zprices.ll_prices[k]);
                         }
+                        bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1536u, 0u), bf_v(1536u, 0u);
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
-                        zcr.src = low_mem; zcr.match_cur = out_ref.u32();
-                        zcr.match_pos = out_ref.u32() + BULATLZ_OUT_STRIDE_U32;
-                        zcr.match_len = out_ref.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        zcr.src = low_mem; zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 1024u; zcr.pos_end = 2560u;
                         zcr.dp_M_p1 = BULATLZ_OPT_ZSTD_INF_STATE; zcr.dp_L = BULATLZ_OPT_ZSTD_INF_STATE;
                         zcr.dp[0] = BULATLZ_OPT_ZSTD_INF_STATE;
@@ -1982,9 +1972,7 @@ bool run_verification_suite() {
 
                         zcv = zcr;
                         zcv.src = nullptr;
-                        zcv.match_cur = out_v.u32();
-                        zcv.match_pos = out_v.u32() + BULATLZ_OUT_STRIDE_U32;
-                        zcv.match_len = out_v.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
+                        zcv.matches = out_v.u32();
                         zcv.pos_start = low_pos + 1024u; zcv.pos_end = low_pos + 2560u;
                         zcv.best_flags = bf_v.data();
 
