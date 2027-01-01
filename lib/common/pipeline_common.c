@@ -703,7 +703,7 @@ bulatlz_status bulatlz_pipeline_compress_chunk(bulatlz_mf_workspace*    ws,
             blk.dst            = dst;
             blk.dst_cap        = dst_cap;
 
-            ops->init_parser(ws, pipe, &p, &runner);
+            ops->init_parser(ws, pipe, &p, &plan, &runner);
 
             /* Edge case: block_size == 1 without prefix ends block 0 at pos 1 before Pass 1 starts at pos 1. */
             if (blk.next_block_end <= runner.start) {

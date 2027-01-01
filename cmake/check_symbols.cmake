@@ -229,6 +229,7 @@ else()
             bulatlz_asm_opt_mf_pass2_m32_avx2
             bulatlz_asm_opt_parser_deflate_k3_avx2
             bulatlz_asm_opt_parser_zstd_k3_avx2
+            bulatlz_asm_opt_parser_zstd_s3_k3_avx2
         )
     endif()
     foreach(_sym IN LISTS _required_internal)

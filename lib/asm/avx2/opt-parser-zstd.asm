@@ -7,9 +7,12 @@
 ; Target: x86-64-v3 (AVX2 + BMI1 + BMI2 + LZCNT, tuned for AMD Zen 3),
 ;         Win64 & SysV via x86inc.asm.
 ; Exported symbols:
-;   bulatlz_asm_opt_parser_zstd_k3_avx2  (K = 3 inline matches per position)
-;   bulatlz_asm_opt_parser_zstd_k4_avx2  (K = 4 inline matches per position)
-;   bulatlz_asm_opt_parser_zstd_k5_avx2  (K = 5 inline matches per position)
+;   bulatlz_asm_opt_parser_zstd_k3_avx2     (K = 3 inline matches per position)
+;   bulatlz_asm_opt_parser_zstd_k4_avx2     (K = 4 inline matches per position)
+;   bulatlz_asm_opt_parser_zstd_k5_avx2     (K = 5 inline matches per position)
+;   bulatlz_asm_opt_parser_zstd_s3_k3_avx2  (inline 3..8B ht3 lookup + K = 3)
+;   bulatlz_asm_opt_parser_zstd_s3_k4_avx2  (inline 3..8B ht3 lookup + K = 4)
+;   bulatlz_asm_opt_parser_zstd_s3_k5_avx2  (inline 3..8B ht3 lookup + K = 5)
 ;
 ; Algorithm (2-state DP: dp_M in YMM + dp_L/litlen in GPRs, Variant 3 inline K):
 ;   - Consumes Pass 2 SoA match arrays (match_cur, match_pos, match_len) directly
@@ -98,7 +101,7 @@ INIT_YMM avx2
 ;   r11 = &inv_M_zstd_0 (base of inv_M_zstd[0], with inv_M_zstd[-8] at -256)
 ;   r12 = 0 (constant for cmovae)
 ;   r13 = 34 (OPT_ZSTD_MAX_LEN constant for cmova)
-;   r14 = best_flags - (pos_start + 1) (so [r14 + r0] writes best_flags[cur_pos - pos_start])
+;   r14 = best_flags - (pos_start + 1) when USE_S3=0; src - 1 when USE_S3=1
 ;
 ; YMMs:
 ;   m0..m3  = dp_e0, dp_o0, dp_e1, dp_o1 covering dp_M[pos+2 .. pos+33]
@@ -111,15 +114,55 @@ INIT_YMM avx2
 ;   m13     = d16_1 (lengths 11..18 | 27..34) / scratch in DP
 ;   m14,m15 = scratch
 ;
-; Local stack slots (`-48`):
+; Local stack slots (`-48` when USE_S3=0; `-80` when USE_S3=1):
 ;   [rsp +  0] = ctx (OptParserZstdCtx*)
 ;   [rsp +  8] = total_end_p1 (pos_end + 1, uint64_t)
 ;   [rsp + 16] = chunk_end_p1 (min(cur + 4096, pos_end) + 1, uint64_t)
 ;   [rsp + 24] = chunk_even_p1 (inner 2x loop limit, uint64_t)
-;   [rsp + 32] = src - 1 (const uint8_t*)
+;   [rsp + 32] = src - 1 (USE_S3=0) / best_flags - (pos_start + 1) (USE_S3=1)
 ;   [rsp + 40] = dp_M_even (uint32_t delay slot for even steps)
 ;   [rsp + 44] = dp_M_odd  (uint32_t delay slot for odd steps)
+;   [rsp + 48] = ht3 (uint32_t*, USE_S3=1)
+;   [rsp + 56] = short_dist - (pos_start + 1)*4 (uint32_t*, USE_S3=1)
+;   [rsp + 64] = short_max_dist (uint32_t, USE_S3=1)
 ; =============================================================================
+
+; Inline 1-slot 3-byte hash-table lookup (up to 8-byte LCP) updating d16_0 (m12).
+; Runs right after Pass 2 match slots + `mov r1, r2` so match_idx advances early
+; without stalling on the hash lookup latency chain.
+; Expects r14 = src - 1, r0 = cur_pos + 1 (zero-extended), r12 = 0.
+; Stores short_dist[cur_pos - pos_start] (0 on miss/out-of-dict, else dist in [1..short_max_dist]).
+; Clobbers r2, r3, r4, m14; updates m12 via vpminuw.
+%macro OPT_ZSTD_SHORT_SLOT 0
+    mov     r2,  qword [r14 + r0]                   ; cur8 = src[cur_pos .. cur_pos + 7]
+    imul    r3d, r2d, HASH3_K32                     ; ZSTD_hash3 (byte 3 drops out mod 2^32)
+    shr     r3d, OPT_ZSTD_HT3_SHIFT                 ; bucket in [0 .. 16383]
+    mov     r4,  [rsp + 48]                         ; ht3
+    lea     r4,  [r4 + r3*4]                        ; &ht3[h] (2-component LEA)
+    mov     r3d, dword [r4]                         ; old mp1 = match_pos + 1 (0 if empty)
+    mov     dword [r4], r0d                         ; ht3[h] = cur_pos + 1
+
+    test    r3d, r3d
+    cmovz   r3d, r0d                                ; empty -> r0d (in-bounds, dist = 0)
+    mov     r4d, r0d
+    sub     r4d, r3d                                ; dist = 0 (if empty) or r0d - mp1 (>= 1)
+    cmp     r4d, dword [rsp + 64]                   ; A <=> dist > short_max_dist
+    cmova   r3d, r0d                                ; out-of-dict -> r0d (in-bounds)
+    cmova   r4d, r12d                               ; out-of-dict -> dist = 0
+
+    xor     r2,  qword [r14 + r3]                   ; 8-byte diff (0 if invalid)
+    tzcnt   r2,  r2                                 ; 0..64 (same src/dst avoids false dep)
+    mov     r3,  [rsp + 56]                         ; short_dist - (pos_start + 1)*4
+    mov     dword [r3 + r0*4], r4d                  ; store short_dist[cur_pos - pos_start]
+    lea     r3,  [r4 + 3]                           ; off_base = (uint64_t)dist + 3 (3 if invalid -> lz=62)
+    lzcnt   r3,  r3                                 ; lz in [31..62] (parallel with tzcnt)
+    vpbroadcastw m14, word [r10 + r3*2]             ; of_prices_lz[lz]
+    and     r2d, -8                                 ; short_len * 8 in {0, 8, ..., 64}
+    test    r4d, r4d
+    cmovz   r2d, r12d                               ; invalid -> 0 (inv_M_zstd[0] = all 0xFFFF)
+    vpor    m14, m14, [r11 + r2*4]                  ; short match price for len 3..short_len
+    vpminuw m12, m12, m14                           ; d16_0 = min(pass2 d16_0, short d16_0)
+%endmacro
 
 ; Single inline match slot %1 (0 .. K-1):
 ;   - Reads match_cur/match_pos/match_len at [base + r1*4 + %1*4].
@@ -153,13 +196,14 @@ INIT_YMM avx2
 %endif
 %endmacro
 
-; Full single-position 2-state step (inline K matches + >K check + scalar dp_L + Modulo-2 dp_M):
+; Full single-position 2-state step (inline K matches + >K check + optional s3 + scalar dp_L + Modulo-2 dp_M):
 ;   %1 = label suffix (0, 1, t)
 ;   %2 = K (3, 4, 5)
 ;   %3, %4, %5, %6 = numeric YMM indices for (dp_e0, dp_o0, dp_e1, dp_o1)
 ;   %7 = stack offset of current dp_M delay slot (40 for even, 44 for odd)
+;   %8 = USE_S3 (0 or 1)
 ; On exit: new (dp_e0, dp_o0, dp_e1, dp_o1) live in (m%4, m%3, m%6, m%5) and r0d += 1.
-%macro OPT_ZSTD_DP_STEP 7
+%macro OPT_ZSTD_DP_STEP 8
     mov     r2, r1                                  ; next_idx = match_idx
 %assign _slot 0
 %rep %2
@@ -170,6 +214,9 @@ INIT_YMM avx2
     jb      .slow_%1
 .after_%1:
     mov     r1, r2                                  ; match_idx = next_idx (r2 is now free)
+%if (%8) != 0
+    OPT_ZSTD_SHORT_SLOT
+%endif
 
     ; First half (lengths 3..10 | 19..26): unpack d16_0 -> c_e0 (m15), c_o0 (m12)
     vpmaddwd m15, m12, m8                           ; even words << 5 (INF16 -> -32)
@@ -210,11 +257,19 @@ INIT_YMM avx2
     sbb     r2d, r2d                                ; -1 if from_M, else 0
     and     r2d, 64                                 ; bit 6 = from_M << 6
     or      r4d, r2d                                ; r4d = full best_flags[pos]
+%if (%8) != 0
+    mov     r2,  [rsp + 32]                         ; best_flags - (pos_start + 1)
+    mov     byte [r2 + r0], r4b                     ; store best_flags[pos]
+
+    ; Add literal byte price to dp_L[pos + 1]
+    movzx   r2d, byte [r14 + r0]                    ; src[pos] (r14 = src - 1)
+%else
     mov     byte [r14 + r0], r4b                    ; store best_flags[pos]
 
     ; Add literal byte price to dp_L[pos + 1]
     mov     r2,  [rsp + 32]                         ; src - 1
     movzx   r2d, byte [r2 + r0]                     ; src[pos]
+%endif
     add     r5d, dword [r10 + OptParserZstdPrices.lit_prices + r2*4] ; dp_L[pos + 1]
 
     ; 4. Relax first half and shift dp_M window left by 1 position
@@ -328,10 +383,14 @@ ALIGN 16
 %endmacro
 
 ; =============================================================================
-; Exported kernel generator: OPT_PARSER_ZSTD_FUNC <name>, <K>
+; Exported kernel generator: OPT_PARSER_ZSTD_FUNC <name>, <K>, <USE_S3>
 ; =============================================================================
-%macro OPT_PARSER_ZSTD_FUNC 2
+%macro OPT_PARSER_ZSTD_FUNC 3
+%if (%3) != 0
+cglobal %1, 1, 15, 16, -80, ctx
+%else
 cglobal %1, 1, 15, 16, -48, ctx
+%endif
     mov     r1d, dword [r0 + OptParserZstdCtx.pos_start]
     mov     r2d, dword [r0 + OptParserZstdCtx.pos_end]
     cmp     r1d, r2d
@@ -341,9 +400,26 @@ cglobal %1, 1, 15, 16, -48, ctx
     lea     r3, [r2 + 1]                            ; total_end_p1 = pos_end + 1 (64-bit)
     mov     [rsp + 8], r3
 
+%if (%3) != 0
+    mov     r14, [r0 + OptParserZstdCtx.src]
+    dec     r14                                     ; r14 = src - 1 so [r14 + r0] == src[pos]
+    mov     r3,  [r0 + OptParserZstdCtx.best_flags]
+    sub     r3,  r1                                 ; best_flags - pos_start (r1 zero-extended)
+    dec     r3                                      ; best_flags - (pos_start + 1)
+    mov     [rsp + 32], r3
+    mov     r3,  [r0 + OptParserZstdCtx.ht3]
+    mov     [rsp + 48], r3
+    mov     r3,  [r0 + OptParserZstdCtx.short_dist]
+    lea     r4,  [r1*4 + 4]                         ; (uint64_t)(pos_start + 1) * 4
+    sub     r3,  r4                                 ; short_dist - (pos_start + 1) * 4
+    mov     [rsp + 56], r3
+    mov     r3d, dword [r0 + OptParserZstdCtx.short_max_dist]
+    mov     dword [rsp + 64], r3d
+%else
     mov     r3,  [r0 + OptParserZstdCtx.src]
     dec     r3                                      ; src - 1 so [src_m1 + r0] == src[pos]
     mov     [rsp + 32], r3
+%endif
     mov     r3d, dword [r0 + OptParserZstdCtx.dp_M_cur]
     mov     dword [rsp + 40], r3d                   ; dp_M_even = dp_M[pos]
     mov     r3d, dword [r0 + OptParserZstdCtx.dp_M_p1]
@@ -358,9 +434,11 @@ cglobal %1, 1, 15, 16, -48, ctx
     lea     r11, [rel inv_M_zstd_0]
     xor     r12d, r12d                              ; const 0
     mov     r13d, OPT_ZSTD_MAX_LEN                  ; const 34
+%if (%3) == 0
     mov     r14, [r0 + OptParserZstdCtx.best_flags]
     sub     r14, r1                                 ; best_flags - pos_start (r1 zero-extended)
     dec     r14                                     ; best_flags - (pos_start + 1)
+%endif
 
     ; Load DP state dp_M[pos+2 .. pos+33] and ML/vector constants
     vmovdqu m0, [r0 + OptParserZstdCtx.dp + 0]
@@ -398,8 +476,8 @@ cglobal %1, 1, 15, 16, -48, ctx
 
 ALIGN 32
 .loop:
-    OPT_ZSTD_DP_STEP 0, %2, 0, 1, 2, 3, 40
-    OPT_ZSTD_DP_STEP 1, %2, 1, 0, 3, 2, 44
+    OPT_ZSTD_DP_STEP 0, %2, 0, 1, 2, 3, 40, %3
+    OPT_ZSTD_DP_STEP 1, %2, 1, 0, 3, 2, 44, %3
     cmp     r0, [rsp + 24]
     jb      .loop
 
@@ -413,7 +491,7 @@ ALIGN 32
 .tail:
     cmp     r0, [rsp + 8]
     jae     .done
-    OPT_ZSTD_DP_STEP t, %2, 0, 1, 2, 3, 40
+    OPT_ZSTD_DP_STEP t, %2, 0, 1, 2, 3, 40, %3
     ; Normalize swapped registers (m1, m0, m3, m2) -> (m0, m1, m2, m3)
     ; and swap [rsp + 40] (dp_M[pos_end + 1]) <-> [rsp + 44] (dp_M[pos_end])
     vmovdqa m14, m0
@@ -472,6 +550,9 @@ ALIGN 32
     OPT_ZSTD_SLOW_EXTRA t
 %endmacro
 
-OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k3, 3
-OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k4, 4
-OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k5, 5
+OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k3,    3, 0
+OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k4,    4, 0
+OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k5,    5, 0
+OPT_PARSER_ZSTD_FUNC opt_parser_zstd_s3_k3, 3, 1
+OPT_PARSER_ZSTD_FUNC opt_parser_zstd_s3_k4, 4, 1
+OPT_PARSER_ZSTD_FUNC opt_parser_zstd_s3_k5, 5, 1

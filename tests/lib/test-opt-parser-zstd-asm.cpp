@@ -497,7 +497,7 @@ static void check_case(const char* label,
                     ma_with_sentinels.cur.data(),
                     ma_with_sentinels.pos.data(),
                     ma_with_sentinels.len.data(),
-                    num_valid_matches, &prices,
+                    num_valid_matches, nullptr, 0u, nullptr, &prices,
                     &seqs.buf, &last_lits, &lits, &mats);
                 assert(tb_ok);
                 (void)tb_ok;
@@ -1216,6 +1216,7 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
                     flags.data(), block_start, block_len, end_in_lit,
                     blk_matches.cur_data(), blk_matches.pos_data(),
                     blk_matches.len_data(), blk_matches.size(),
+                    nullptr, 0u, nullptr,
                     &prices, &block_seqs.buf, &last_lits, &total_lits, &total_mats);
                 assert(tb_ok);
                 (void)tb_ok;
@@ -1647,6 +1648,7 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
                     flags.data(), block_start, block_len, end_in_lit,
                     blk_matches.cur_data(), blk_matches.pos_data(),
                     blk_matches.len_data(), blk_matches.size(),
+                    nullptr, 0u, nullptr,
                     &prices, &block_seqs.buf, &last_lits, &total_lits, &total_mats);
                 assert(tb_ok);
                 (void)tb_ok;

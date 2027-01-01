@@ -342,11 +342,13 @@ static bulatlz_status deflate_begin_chunk(bulatlz_mf_workspace*          ws,
 static void deflate_init_parser(bulatlz_mf_workspace*          ws,
                                 void*                          codec_pipe,
                                 const bulatlz_resolved_params* p,
+                                const bulatlz_chunk_plan*      plan,
                                 const bulatlz_mf_runner*       runner) {
     bulatlz_deflate_pipeline* const pipe      = (bulatlz_deflate_pipeline*)codec_pipe;
     const uint32_t* const           out_cur   = bulatlz_aligned_buf_u32(&ws->matches);
     const uint32_t* const           out_match = out_cur + BULATLZ_OUT_STRIDE_U32;
     const uint32_t* const           out_len   = out_cur + 2u * BULATLZ_OUT_STRIDE_U32;
+    (void)plan;
 
     pipe->p3_fn = (p->parser_k == 3u)
                       ? &bulatlz_asm_opt_parser_deflate_k3_avx2

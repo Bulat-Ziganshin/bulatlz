@@ -10,7 +10,8 @@
 //   - test_cctx_reuse_and_error_recovery       : DEFLATE & Zstd reuse, mid-stream/tail DST_TOO_SMALL recovery,
 //                                                cross-codec workspace reuse and incremental hash-table zeroing
 //   - test_overrun_parity_and_short_matches    : bit-exact parity across src_overrun 0..128/SIZE_MAX and padding fills,
-//                                                C++ no-overrun overloads, and short-buffer (7..64 B) match finding
+//                                                C++ no-overrun overloads, short-buffer (7..64 B) match finding,
+//                                                and Zstd N=5 inline 3/4-byte short-match compression & dict_size=1
 
 #include <algorithm>
 #include <cassert>
@@ -748,6 +749,104 @@ void test_overrun_parity_and_short_matches() {
 #endif
                 }
             }
+        }
+    }
+
+    // 3. Zstd with N=5 finds genuine 3- and 4-byte matches via inline ht3 when zero >=5-byte repeats exist
+    {
+        // Collect unique separator bytes disjoint from {'A','B','C','D','X','Y','Z'}.
+        // Every non-separator run is <= 4 bytes, so every 5-byte window contains a unique
+        // separator byte that occurs only once -> mathematically zero >= 5-byte repeats.
+        std::vector<uint8_t> seps;
+        seps.reserve(249u);
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            if (b != static_cast<uint32_t>('A') && b != static_cast<uint32_t>('B') &&
+                b != static_cast<uint32_t>('C') && b != static_cast<uint32_t>('D') &&
+                b != static_cast<uint32_t>('X') && b != static_cast<uint32_t>('Y') &&
+                b != static_cast<uint32_t>('Z')) {
+                seps.push_back(static_cast<uint8_t>(b));
+            }
+        }
+        assert(seps.size() == 249u);
+
+        // Combined 4-byte + 3-byte repeat payload (zero >= 5-byte repeats)
+        std::vector<uint8_t> payload_34;
+        payload_34.reserve(150u * 5u + 90u * 4u);
+        for (size_t i = 0u; i < 150u; ++i) {
+            payload_34.push_back(seps[i]);
+            payload_34.push_back(static_cast<uint8_t>('A'));
+            payload_34.push_back(static_cast<uint8_t>('B'));
+            payload_34.push_back(static_cast<uint8_t>('C'));
+            payload_34.push_back(static_cast<uint8_t>('D'));
+        }
+        for (size_t i = 0u; i < 90u; ++i) {
+            payload_34.push_back(seps[150u + i]);
+            payload_34.push_back(static_cast<uint8_t>('X'));
+            payload_34.push_back(static_cast<uint8_t>('Y'));
+            payload_34.push_back(static_cast<uint8_t>('Z'));
+        }
+
+        // Pure 3-byte repeat payload (zero >= 4-byte repeats)
+        std::vector<uint8_t> payload_3only;
+        payload_3only.reserve(180u * 4u);
+        for (size_t i = 0u; i < 180u; ++i) {
+            payload_3only.push_back(seps[i]);
+            payload_3only.push_back(static_cast<uint8_t>('X'));
+            payload_3only.push_back(static_cast<uint8_t>('Y'));
+            payload_3only.push_back(static_cast<uint8_t>('Z'));
+        }
+
+        const std::vector<uint8_t>* short_payloads[2] = {&payload_34, &payload_3only};
+        const uint8_t               pad_fills[3]      = {0x00u, 0xFFu, static_cast<uint8_t>('A')};
+
+        for (size_t pi = 0u; pi < 2u; ++pi) {
+            const std::vector<uint8_t>& payload = *short_payloads[pi];
+            bulatlz::Params             zp      = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+            zp.min_match_len                    = 5u;
+
+            const size_t         bound = bulatlz::compress_bound(zp, payload.size());
+            std::vector<uint8_t> dst0(bound);
+            size_t               sz0 = 0u;
+            bulatlz::Stats       st0{};
+            assert(comp.compress(zp, payload.data(), payload.size(), dst0.data(), dst0.size(), sz0, &st0)
+                   == BULATLZ_OK);
+            assert(st0.matches == 0u);
+            assert(st0.match_tokens > 0u);
+            assert(sz0 < payload.size());
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+            verify_zstd_decompress(dst0.data(), sz0, payload);
+#endif
+
+            // Bit-exact parity between src_overrun == 0 and src_overrun == 128 across distinct padding fills
+            std::vector<uint8_t> padded(payload.size() + 128u);
+            std::memcpy(padded.data(), payload.data(), payload.size());
+            std::vector<uint8_t> dst128(bound);
+            for (size_t fi = 0u; fi < 3u; ++fi) {
+                std::memset(padded.data() + payload.size(), pad_fills[fi], 128u);
+                size_t         sz128 = 0u;
+                bulatlz::Stats st128{};
+                assert(comp.compress(zp, padded.data(), payload.size(), 128u,
+                                     dst128.data(), dst128.size(), sz128, &st128)
+                       == BULATLZ_OK);
+                assert(sz128 == sz0);
+                assert(std::memcmp(dst128.data(), dst0.data(), sz0) == 0);
+                assert(st128.matches == 0u);
+                assert(st128.match_tokens == st0.match_tokens);
+            }
+
+            // dict_size == 1 disables both Pass 1 and ht3 short matches (short_max_dist == 0)
+            bulatlz::Params zp_d1 = zp;
+            zp_d1.dict_size       = 1u;
+            std::vector<uint8_t> dst_d1(bulatlz::compress_bound(zp_d1, payload.size()));
+            size_t               sz_d1 = 0u;
+            bulatlz::Stats       st_d1{};
+            assert(comp.compress(zp_d1, payload.data(), payload.size(), dst_d1.data(), dst_d1.size(), sz_d1, &st_d1)
+                   == BULATLZ_OK);
+            assert(st_d1.matches == 0u);
+            assert(st_d1.match_tokens == 0u);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+            verify_zstd_decompress(dst_d1.data(), sz_d1, payload);
+#endif
         }
     }
 }

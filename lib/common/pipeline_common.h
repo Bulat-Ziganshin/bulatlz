@@ -151,14 +151,23 @@ static inline void bulatlz_ws_zero_table(bulatlz_mf_workspace* ws, size_t bytes)
 
 #ifdef BULATLZ_HAS_ASM
 
+/* Table synchronization action communicated to codec-local tables (e.g. Zstd ht3). */
+typedef enum bulatlz_table_action {
+    BULATLZ_TABLE_RESET = 0,
+    BULATLZ_TABLE_SHIFT = 1,
+    BULATLZ_TABLE_AGE   = 2
+} bulatlz_table_action;
+
 /* Resolved chunk coordinate mapping returned by bulatlz_pipeline_prepare_chunk(). */
 typedef struct bulatlz_chunk_plan {
-    uintptr_t      src_virt_base;     /* Virtual base for ASM Pass 1/2/3 (arbitrary uintptr_t) */
-    const uint8_t* real_buf;          /* Real in-bounds pointer corresponding to buf_logical_start */
-    uint32_t       buf_logical_start; /* Logical position corresponding to real_buf[0] */
-    uint32_t       src_offset;        /* Logical position corresponding to buf + prefix_size */
-    uint32_t       eff_prefix;        /* Effective prefix length (<= min(prefix_size, dict_size)) */
-    uint32_t       hashed_end;        /* Exclusive end of genuinely-tagged positions inserted into hashtable */
+    uintptr_t            src_virt_base;     /* Virtual base for ASM Pass 1/2/3 (arbitrary uintptr_t) */
+    const uint8_t*       real_buf;          /* Real in-bounds pointer corresponding to buf_logical_start */
+    uint32_t             buf_logical_start; /* Logical position corresponding to real_buf[0] */
+    uint32_t             src_offset;        /* Logical position corresponding to buf + prefix_size */
+    uint32_t             eff_prefix;        /* Effective prefix length (<= min(prefix_size, dict_size)) */
+    uint32_t             hashed_end;        /* Exclusive end of genuinely-tagged positions inserted into hashtable */
+    bulatlz_table_action table_action;      /* Table sync action for codec-local tables */
+    uint32_t             age_delta;         /* Aging shift delta when table_action == BULATLZ_TABLE_AGE */
 } bulatlz_chunk_plan;
 
 /* Accumulated Pass 1 / Pass 2 batch counters. */
@@ -292,6 +301,7 @@ typedef struct bulatlz_codec_ops {
     void           (*init_parser)(bulatlz_mf_workspace*          ws,
                                   void*                          pipe,
                                   const bulatlz_resolved_params* p,
+                                  const bulatlz_chunk_plan*      plan,
                                   const bulatlz_mf_runner*       runner);
     uint64_t       (*run_parser_step)(bulatlz_mf_workspace* ws,
                                       void*                 pipe,

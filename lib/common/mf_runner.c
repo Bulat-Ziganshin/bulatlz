@@ -416,6 +416,8 @@ bulatlz_status bulatlz_pipeline_prepare_chunk(bulatlz_mf_workspace* ws,
         out->src_offset        = eff_prefix;
         out->eff_prefix        = eff_prefix;
         out->hashed_end        = (1u < b.ins_genuine_end) ? b.ins_genuine_end : 0u;
+        out->table_action      = BULATLZ_TABLE_RESET;
+        out->age_delta         = 0u;
         return BULATLZ_OK;
     }
 
@@ -454,6 +456,8 @@ bulatlz_status bulatlz_pipeline_prepare_chunk(bulatlz_mf_workspace* ws,
             out->src_offset        = src_offset;
             out->eff_prefix        = eff_prefix;
             out->hashed_end        = hashed_end;
+            out->table_action      = BULATLZ_TABLE_SHIFT;
+            out->age_delta         = 0u;
             return BULATLZ_OK;
         }
     }
@@ -465,19 +469,27 @@ bulatlz_status bulatlz_pipeline_prepare_chunk(bulatlz_mf_workspace* ws,
     }
 
     {
-        const mf_chunk_bounds b          = mf_calc_chunk_bounds(eff_prefix, src_size, N, is_final);
-        uint32_t              hashed_end = 0u;
+        const mf_chunk_bounds b            = mf_calc_chunk_bounds(eff_prefix, src_size, N, is_final);
+        uint32_t              hashed_end   = 0u;
+        bulatlz_table_action  table_action = BULATLZ_TABLE_RESET;
+        uint32_t              age_delta    = 0u;
 
         if (eff_prefix <= s->prev_logical_end) {
             const uint32_t delta = s->prev_logical_end - eff_prefix;
-            if (delta > 0u && ws->table_dirty) {
-                if (eff_prefix == 0u) {
+            if (eff_prefix == 0u) {
+                if (delta > 0u && ws->table_dirty) {
                     bulatlz_ws_zero_table(ws, (size_t)p->hash_table_bytes);
-                } else {
+                }
+                table_action = BULATLZ_TABLE_RESET;
+                age_delta    = 0u;
+            } else {
+                if (delta > 0u && ws->table_dirty) {
                     const bulatlz_table_age_kernel_fn age_fn = table_select_age_kernel(p->chain_len);
                     age_fn(bulatlz_aligned_buf_u8(&ws->hashtable), p->hash_table_rows, delta);
                     bulatlz_ws_mark_table_dirty(ws);
                 }
+                table_action = BULATLZ_TABLE_AGE;
+                age_delta    = delta;
             }
             {
                 const uint32_t aged_hashed = (s->prev_hashed_end > delta) ? (s->prev_hashed_end - delta) : 0u;
@@ -497,7 +509,9 @@ bulatlz_status bulatlz_pipeline_prepare_chunk(bulatlz_mf_workspace* ws,
                 pass1_run_insert_safe(ws, p, (uintptr_t)real_base, real_base, 0u,
                                       b.logical_end, b.genuine_end, eff_overrun, 1u, b.ins_end);
             }
-            hashed_end = (1u < b.ins_genuine_end) ? b.ins_genuine_end : 0u;
+            hashed_end   = (1u < b.ins_genuine_end) ? b.ins_genuine_end : 0u;
+            table_action = BULATLZ_TABLE_RESET;
+            age_delta    = 0u;
         }
 
         out->src_virt_base     = (uintptr_t)real_base;
@@ -506,6 +520,8 @@ bulatlz_status bulatlz_pipeline_prepare_chunk(bulatlz_mf_workspace* ws,
         out->src_offset        = eff_prefix;
         out->eff_prefix        = eff_prefix;
         out->hashed_end        = hashed_end;
+        out->table_action      = table_action;
+        out->age_delta         = age_delta;
     }
     return BULATLZ_OK;
 }

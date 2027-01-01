@@ -637,6 +637,23 @@ if(BULATLZ_BUILD_TESTS)
         set_tests_properties(test-opt-parser-zstd-asm PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
+    # 6b. AVX2 Zstd Optimal Parser s3 (inline 3..8B short-match) NASM kernel verification test (lib)
+    if(TARGET bulatlz_asm AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/test-opt-parser-zstd-s3-asm.cpp")
+        add_executable(test-opt-parser-zstd-s3-asm
+            tests/lib/test-opt-parser-zstd-s3-asm.cpp
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/zstd/zstd_pipeline.c"
+        )
+        target_include_directories(test-opt-parser-zstd-s3-asm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(test-opt-parser-zstd-s3-asm PRIVATE BULATLZ_HAS_ASM=1)
+        target_link_libraries(test-opt-parser-zstd-s3-asm PRIVATE bulatlz_warnings bulatlz_test_flags bulatlz_asm bulatlz_zstd)
+        if(BULATLZ_ZSTD_DECODER_TARGET)
+            target_link_libraries(test-opt-parser-zstd-s3-asm PRIVATE ${BULATLZ_ZSTD_DECODER_TARGET})
+            target_compile_definitions(test-opt-parser-zstd-s3-asm PRIVATE BULATLZ_HAS_LIBZSTD_DECODER=1)
+        endif()
+        add_test(NAME test-opt-parser-zstd-s3-asm COMMAND test-opt-parser-zstd-s3-asm --verify)
+        set_tests_properties(test-opt-parser-zstd-s3-asm PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     # 7. Strict C++11 / C11 public API consumer tests (strictly isolated to include/)
     foreach(_api_test IN ITEMS test-bulatlz-api-contracts test-bulatlz-api-roundtrip test-bulatlz-api-multistep test-bulatlz-api-safety)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/${_api_test}.cpp")
