@@ -77,6 +77,7 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
     uint32_t       block_size;
     uint32_t       hash_bits;
     uint32_t       max_hb;
+    uint32_t       ht3_bits = 0u;
     uint64_t       rows;
     uint64_t       table_bytes;
 
@@ -178,10 +179,25 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
         return BULATLZ_ERR_INVALID_PARAM;
     }
 
-    out->pass             = pass;
-    out->dict_size        = dict_size;
-    out->hash_bits        = hash_bits;
-    out->block_size       = block_size;
+    if (!spec->supports_min_match_3) {
+        if (raw->ht3_bits != 0u) {
+            ws->last_error = "codec does not support ht3_bits";
+            return BULATLZ_ERR_INVALID_PARAM;
+        }
+    } else {
+        if (raw->ht3_bits > BULATLZ_OPT_ZSTD_HT3_MAX_BITS) {
+            ws->last_error = "ht3_bits must be in 0..24";
+            return BULATLZ_ERR_INVALID_PARAM;
+        }
+        if (N == 3u && pass >= 3u) {
+            ht3_bits = (raw->ht3_bits != 0u) ? raw->ht3_bits : spec->default_ht3_bits;
+        }
+    }
+
+    out->pass                = pass;
+    out->dict_size           = dict_size;
+    out->hash_bits           = hash_bits;
+    out->block_size          = block_size;
     out->min_match_len       = N;
     out->pass1_min_match_len = pass1_N;
     out->max_match_len       = max_len;
@@ -194,6 +210,11 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
     out->hash_table_rows     = rows;
     out->hash_table_bytes    = table_bytes;
     out->hash_shift          = bulatlz_pass1_hash_shift(pass1_N, W, hash_bits);
+    if (ht3_bits != 0u) {
+        out->ht3_bits  = ht3_bits;
+        out->ht3_shift = bulatlz_opt_zstd_ht3_shift(ht3_bits);
+        out->ht3_bytes = bulatlz_opt_zstd_ht3_bytes(ht3_bits);
+    }
     out->content_checksum    = (raw->content_checksum != 0u);
     return BULATLZ_OK;
 }
@@ -419,6 +440,8 @@ static void pipeline_commit_info(bulatlz_mf_workspace* ws, const bulatlz_resolve
     ws->last_info.hash_bits        = p->hash_bits;
     ws->last_info.pass1_prefetch   = p->pass1_prefetch;
     ws->last_info.batch_cand_cap   = BULATLZ_BATCH_CAND_CAP;
+    ws->last_info.ht3_bits         = p->ht3_bits;
+    ws->last_info.ht3_table_bytes  = p->ht3_bytes;
     ws->has_info                   = true;
 }
 

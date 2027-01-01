@@ -291,6 +291,21 @@ inline bool parse_param_list(const std::string& list,
                 }
                 ov.hash_kind  = HashOverrideKind::row_bits;
                 ov.hash_value = v;
+            } else if (klow == "ht3") {
+                uint64_t bytes = 0u;
+                if (!parse_byte_size(val, "ht3", bytes, err, 1u)) {
+                    return false;
+                }
+                ov.ht3_kind  = Ht3OverrideKind::bytes;
+                ov.ht3_value = bytes;
+            } else if (klow == "ht3log" || klow == "ht3bits") {
+                uint64_t v = 0u;
+                const char* const name = (klow == "ht3bits") ? "ht3Bits" : "ht3Log";
+                if (!parse_u64_strict(val, name, v, err, kMinHt3Bits, kMaxHt3Bits)) {
+                    return false;
+                }
+                ov.ht3_kind  = Ht3OverrideKind::bits;
+                ov.ht3_value = v;
             } else if (klow == "searchlog" || klow == "slog") {
                 uint64_t v = 0u;
                 if (!parse_u64_strict(val, "searchLog", v, err, 3u, 5u)) {
@@ -1020,6 +1035,8 @@ inline void print_full_help(const char* prog) {
         "  hashLog=N, hlog=N       Log2 of total hash-table slots (8 * 2^N bytes, up to 32 GiB)\n"
         "  hash=S, h=S             Hash-table budget in bytes (rounded up to 2^k rows, <= 32 GiB)\n"
         "  hashBits=N, hb=N        Direct log2 of hash-table rows (1..29/28/27 for W=8/16/32)\n"
+        "  ht3=S                   Zstd Pass 3 short-match table budget in bytes (rounded up to 2^k, <= 64 MiB)\n"
+        "  ht3Log=N, ht3Bits=N     Zstd Pass 3 short-match table log2 entries (1..24 -> 8 B..64 MiB; default: 14)\n"
         "  searchLog=N, slog=N     Log2 of chain width W (3..5 -> W=8, 16, 32)\n"
         "  chain=W, w=W            Hash-table row width W (8, 16, or 32)\n"
         "  minMatch=N, mml=N, n=N  Minimum match length N (3, 4, or 5 for Zstd; 4 or 5 for DEFLATE)\n"
@@ -1033,8 +1050,8 @@ inline void print_full_help(const char* prog) {
         "Environment variables:\n"
         "  BLZ_NBTHREADS           Default worker thread count when -T/--threads/--single-thread is omitted\n\n"
         "Byte-size suffixes (case-insensitive): b, k/Ki/KB/KiB, m/Mi/MB/MiB, g/Gi/GB/GiB, ^ (2^N).\n"
-        "Bare numbers in dict/hash/block/overlap/jobSize mean bytes.\n\n"
-        "Built-in Zstandard levels (N=3, block=128 KiB; auto-downsized for small files):\n"
+        "Bare numbers in dict/hash/ht3/block/overlap/jobSize mean bytes.\n\n"
+        "Built-in Zstandard levels (N=3, ht3=64 KiB, block=128 KiB; auto-downsized for small files):\n"
         "  -8   dict=2 MiB   hash= 4 MiB   W= 8   (hlog=19, hash_bits=16)\n"
         "  -9   dict=4 MiB   hash= 8 MiB   W= 8   (hlog=20, hash_bits=17)\n"
         "  -10  dict=4 MiB   hash=16 MiB   W= 8   (hlog=21, hash_bits=18)\n"

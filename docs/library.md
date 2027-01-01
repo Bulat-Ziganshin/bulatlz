@@ -74,7 +74,7 @@ Stateful compression lifecycle and diagnostic functions operating on an opaque r
 | bulatlz_compress(cctx, params, src, src_size, src_overrun, dst, dst_cap, out_size, out_stats) | Stateless single-shot compression (Pass 1..`params->pass`, default Pass 1..4) writing compressed bytes (Pass 4) and optional telemetry (`out_stats`). Resets any prior session on entry and leaves `cctx` in IDLE state. |
 | bulatlz_compress_begin(cctx, params, pledged_src_size, flags) | Starts a multi-step chunked compression session (`IDLE` → `ACTIVE`), locking resolved `params`, 64-bit `pledged_src_size` (or BULATLZ_CONTENTSIZE_UNKNOWN), and `flags` (BULATLZ_STREAM_DEFAULT or BULATLZ_STREAM_RAW_BLOCKS). Resets any prior active session immediately. |
 | bulatlz_compress_chunk(cctx, buf, prefix_size, src_size, src_overrun, dst, dst_cap, out_size, end_op, out_stats) | Compresses one contiguous `[prefix \| src \| overrun]` slice inside an ACTIVE session with finalization mode `end_op` (CONTINUE, FLUSH, or FINISH). |
-| bulatlz_cctx_get_info(cctx, out_info) | Queries resolved hash-table footprint, row count, `hash_bits`, Pass 1 prefetch distance, and batch capacity from the most recent successful `prepare()`, `compress_begin()`, or `compress()` call. Returns BULATLZ_ERR_INVALID_STATE if called beforehand. |
+| bulatlz_cctx_get_info(cctx, out_info) | Queries resolved hash-table and Zstd short-match table layout, Pass 1 prefetch distance, and batch capacity from the most recent successful `prepare()`, `compress_begin()`, or `compress()` call. Returns BULATLZ_ERR_INVALID_STATE if called beforehand. |
 | bulatlz_cctx_error_message(cctx) | Returns a short static diagnostic string from the last `prepare()`, `compress_begin()`, `compress_chunk()`, or `compress()` call on `cctx` (`""` on BULATLZ_OK, after `reset()`, or if `cctx == NULL`; read-only `get_info()` preserves it). |
 
 ### 1.2 C++ API (bulatlz.hpp)
@@ -124,7 +124,7 @@ Movable, non-copyable RAII wrapper around `bulatlz_cctx*` (managed via `std::uni
 | compress(params, src, src_size, [src_overrun,] dst, dst_cap, out_size, out_stats = nullptr) | Stateless single-shot compression (Pass 1..`params.pass`, default Pass 1..4), writing compressed bytes (Pass 4) into `dst`, setting `out_size`, and optionally filling `*out_stats`. Omitting `src_overrun` passes 0. |
 | compress_begin(params, pledged_src_size = BULATLZ_CONTENTSIZE_UNKNOWN, flags = BULATLZ_STREAM_DEFAULT) | Starts a multi-step chunked session on this context, resetting any prior active session. |
 | compress_chunk(buf, prefix_size, src_size, [src_overrun,] dst, dst_cap, out_size, end_op = BULATLZ_END_CONTINUE, out_stats = nullptr) | Compresses one contiguous `[prefix \| src \| overrun]` slice in an active session. Omitting `src_overrun` passes 0. |
-| get_info(out_info) | Populates `CctxInfo` with resolved hash-table footprint, row count, `hash_bits`, Pass 1 prefetch distance, and batch capacity from the most recent successful `prepare()`, `compress_begin()`, or `compress()` call. Returns BULATLZ_ERR_INVALID_STATE if called beforehand. |
+| get_info(out_info) | Populates `CctxInfo` with resolved hash-table and Zstd short-match table layout, Pass 1 prefetch distance, and batch capacity from the most recent successful `prepare()`, `compress_begin()`, or `compress()` call. Returns BULATLZ_ERR_INVALID_STATE if called beforehand. |
 | error_message() | Returns a short static diagnostic string from the last `prepare()`, `compress_begin()`, `compress_chunk()`, or `compress()` call (`""` on BULATLZ_OK, after `reset()`, or `"out of memory"` if `!valid()`; `get_info()` preserves it). |
 | raw() | Returns the underlying `bulatlz_cctx*` (const and non-const overloads) for direct C interop. |
 
@@ -143,6 +143,8 @@ Filled by `bulatlz_cctx_get_info()` / `Compressor::get_info()`:
 | hash_bits | uint32_t | Resolved log2 row count (1..29 for W=8, 1..28 for W=16, 1..27 for W=32). |
 | pass1_prefetch | uint32_t | Effective Pass 1 prefetch distance (2 for N=4; 64 for W=8/16 or 32 for W=32 when N=3 or N=5). |
 | batch_cand_cap | uint32_t | Internal per-batch candidate buffer capacity (3,840). |
+| ht3_bits | uint32_t | Resolved Zstd 3-byte short-match table exponent (1..24 for Zstd with N=3 and Pass 3+; 0 otherwise). |
+| ht3_table_bytes | uint64_t | Resolved Zstd 3-byte short-match table size in bytes (`4ULL << ht3_bits` when active, 0 otherwise; 0-byte streams lazily skip allocation). |
 
 #### bulatlz_stats / bulatlz::Stats
 
@@ -212,12 +214,13 @@ Initialize parameters with `bulatlz_params_init_level(params, codec, level, src_
 | fast_match_len (M) | 32 or 64 | 32 | 32 | Pass 2 SIMD fast comparison width. |
 | parser_k (K) | 3, 4, or 5 | 3 | 3 | Pass 3 inline matches processed per position before cold overflow path. |
 | content_checksum | 0 or 1 | 0 (unsupported) | 0 | Zstd only: 1 appends a 32-bit XXH64 content checksum to each frame; 0 omits it. |
+| ht3_bits | 1..24 or 0 (default) | 0 (unsupported) | 14 (64 KiB) | Zstd Pass 3 only: log2 of 3-byte short-match table entries (4 × 2^ht3_bits bytes, 8 B..64 MiB). Validated in 0..24 on Zstd; ignored (unallocated) when N ≠ 3 or pass < 3. |
 
 ### Compression Levels (8..15) & Small-Input Downsizing
 
 `bulatlz_params_init_level()` / `bulatlz::level_params()` expose the calibrated levels 8..15 (shared with blz; passing `level = 0` selects BULATLZ_DEFAULT_LEVEL = 15):
 
-* **Zstandard** (N = 3, `max_match_len` = 256, `block_size` = 128 KiB, M = 32, K = 3):
+* **Zstandard** (N = 3, `ht3_bits` = 14 / 64 KiB, `max_match_len` = 256, `block_size` = 128 KiB, M = 32, K = 3):
 
 | Level | dict_size | Hash table | W | hash_bits (rows) |
 | :---: | :---: | :---: | :---: | :---: |
@@ -230,9 +233,9 @@ Initialize parameters with `bulatlz_params_init_level(params, codec, level, src_
 | 15 *(default)* | 4 MiB | 64 MiB | 32 | 18 (262,144) |
 
 * **DEFLATE** (`dict_size` = 32 KiB, N = 4, `max_match_len` = 258, `block_size` = 128 KiB, M = 32, K = 3): levels 8–9 use 128 KiB / W=8 (`hash_bits` = 11), level 10 uses 256 KiB / W=8 (12), levels 11–12 use 256 KiB / W=16 (11), level 13 uses 512 KiB / W=16 (12), and levels 14–15 use 512 KiB / W=32 (11).
-* **Automatic small-input downsizing:** passing a known `src_size` smaller than the preset's `dict_size` shrinks both `dict_size` and `hash_bits`:
-  * `src_size == 0` (empty buffer): `dict_size = 1`, `hash_bits = 1` (minimal 128–512 B table).
-  * `0 < src_size < preset_dict`: `dict_size = src_size`, and hash-table budget scales to `min(preset_hash, next_pow2(max(src_size, 1024)) * (preset_hash / preset_dict))`.
+* **Automatic small-input downsizing:** passing a known `src_size` smaller than the preset's `dict_size` shrinks `dict_size`, `hash_bits`, and (for Zstd) `ht3_bits`:
+  * `src_size == 0` (empty buffer): `dict_size = 1`, `hash_bits = 1` (minimal 128–512 B table), and `ht3_bits = 1` (8 B) for Zstd.
+  * `0 < src_size < preset_dict`: `dict_size = src_size`, and hash-table budget scales to `min(preset_hash, next_pow2(max(src_size, 1024)) * (preset_hash / preset_dict))`. For Zstd, `ht3_bits` also scales down to `min(14, log2(next_pow2(max(src_size, 1024))))` (4–32 KiB for 1–8,192 B).
   * `src_size >= preset_dict` or `BULATLZ_CONTENTSIZE_UNKNOWN`: full level preset without downsizing.
 
 ### Memory Footprint
@@ -244,12 +247,12 @@ A `bulatlz_cctx` holds reusable grow-only buffers so repeated calls do not reall
 | 2D Hash Table | 8 × W × 2^hash_bits bytes | Dominant allocation (e.g., 128 KiB for default DEFLATE, 1 MiB for default Zstd, up to 64 MiB for level 15 Zstd). Shared across DEFLATE ↔ Zstd switches. |
 | L2 Batch Scratch | ~84 KiB (N=4) / ~117 KiB (N=3, N=5) | Fixed 64-byte-aligned batch buffers: candidates (32 KiB), matches (48 KiB, Pass 2+), vcompress LUT (4 KiB), and 5-byte Pass 1 prefetch buffer (33 KiB). |
 | Per-Block Scratch (Pass 3+) | ~3.5 MiB at default 128 KiB block | Optimal Parser output (Pass 3+), per-block match list (Pass 4; grows dynamically on match-dense blocks), and codec sequence buffer (Pass 4). |
-| Zstd Short-Match Scratch (Pass 3+, N=3) | ~576 KiB at default 128 KiB block | Allocated lazily on first Zstd Pass 3+ call with N=3: 64 KiB short-match hash table plus a per-block distance buffer (4 B per position, up to 512 KiB). |
+| Zstd Short-Match Scratch (Pass 3+, N=3) | 4 × 2^ht3_bits B + 4 B/pos (576 KiB at default 64 KiB / 128 KiB block) | Allocated lazily on first Zstd Pass 3+ call with N=3: 3-byte short-match hash table (8 B..64 MiB, default 64 KiB) plus a per-block distance buffer (up to 512 KiB). |
 | Zstd Encoder State (Pass 4) | ~632 KiB | Allocated lazily on first Zstd Pass 4 call. |
 | DEFLATE Encoder State (Pass 4) | ~345 KiB at default 128 KiB block | Allocated lazily on first DEFLATE Pass 4 call (~4 KiB state + per-block sequence buffer sized to `block_size`). |
 
 > [!IMPORTANT]
-> **Small-input sizing:** `bulatlz_compress()` honors `params->dict_size` and `params->hash_bits` verbatim without shrinking tables at compression time. For small or variable-size buffers, pass `src_size` to `bulatlz_params_init_level()` / `bulatlz::level_params()` (avoiding 64 MiB allocations on tiny inputs), or scale `dict_size` and `hash_bits` down manually when configuring raw parameters.
+> **Small-input sizing:** `bulatlz_compress()` honors `params->dict_size`, `params->hash_bits`, and `params->ht3_bits` verbatim without shrinking tables at compression time. For small or variable-size buffers, pass `src_size` to `bulatlz_params_init_level()` / `bulatlz::level_params()` (avoiding 64 MiB allocations on tiny inputs), or scale `dict_size`, `hash_bits`, and `ht3_bits` down manually when configuring raw parameters.
 
 ### Parameter Tuning Guide
 
@@ -261,6 +264,7 @@ Start from `bulatlz_params_init_level()` / `bulatlz::level_params()` for calibra
 * **`dict_size`, `hash_bits`, and `chain_len` (W):**
   * Primary speed-vs-ratio knobs. Larger `dict_size` widens match reach and larger hash tables (`hash_bits`) reduce collisions, at the cost of higher RAM usage and more CPU cache misses; increasing W (8 → 16 → 32) checks more candidates per bucket for stronger compression at moderate speed cost.
   * Because `hash_bits` specifies log2 of hash-table rows (table bytes = `8 * W * (1ULL << hash_bits)`), changing `chain_len` after `bulatlz_params_init_level()` scales hash-table memory proportionally unless you adjust `hash_bits` (or reset `hash_bits = 0` for auto-sizing).
+* **`ht3_bits` (Zstd N = 3):** sizes the inline 3-byte short-match hash table used by Pass 3 (default 14 = 64 KiB, range 1..24 = 8 B..64 MiB). Raising `ht3_bits` reduces 3-byte hash collisions across larger dictionaries at the cost of extra RAM and cache pressure (24 is a collision-free 64 MiB bijection); lowering it saves cache footprint on small inputs.
 * **`fast_match_len` (M) and `parser_k` (K):** keep defaults **M = 32** and **K = 3** unless benchmarking workloads with very long matches or unusually high match density.
 * **`max_match_len`:** Pass 2 extends matches up to `max_match_len`, while v0.1 Pass 3/4 DP truncates match lengths to ≤ 32 (DEFLATE) / ≤ 34 (Zstd). Keep the defaults (258 for DEFLATE, 256 for Zstd) for forward compatibility.
 
@@ -693,7 +697,7 @@ Pass 4 (C, once / block; traceback 1 iter / token)
 * **Pass 2 — Match length extension & branchless Pareto filtering** ([opt-mf-pass2.asm](../lib/asm/avx2/opt-mf-pass2.asm), *1 iteration per candidate*): Prefetches candidate source strings 64 candidates ahead, extends matches with 32- or 64-byte AVX2 comparisons (M = 32 or 64, branching to a cold loop only when all M bytes match up to `max_match_len`), and applies a branchless Pareto filter. Because closer offsets typically cost fewer bits to encode, candidates for each position arrive nearest-first and a farther candidate is kept only if it achieves a strictly longer match than all closer ones.
 * **Pass 3 — Branchless forward optimal parsing** ([opt-parser-deflate.asm](../lib/asm/avx2/opt-parser-deflate.asm), [opt-parser-zstd.asm](../lib/asm/avx2/opt-parser-zstd.asm), *1 iteration per position*): Finds a minimum-bit-cost segmentation of the block into literals and matches via forward dynamic programming (DP), pricing tokens in 1/256-bit fixed-point units. Keeping a 32-position lookahead DP window in four YMM registers lets each iteration relax all sub-lengths of up to K inline Pass 2 matches in parallel (K = 3, 4, or 5, with a cold overflow loop for > K):
   * *DEFLATE:* single-state DP (match lengths N..32), writing 1 chosen-length byte per position into `best_dp_bytes[]`.
-  * *Zstandard:* 2-state DP tracking match-ending (`dp_M`, match lengths N..34) and literal-run (`dp_L`, run lengths 0..128) states separately to model non-linear literal-length FSE costs, writing 1 transition-flag byte per position into `best_dp_bytes[]`. When N = 3, Pass 3 additionally probes an inline 64 KiB 1-slot 3-byte hash table (`ht3`) across the full `dict_size` window to find 3–8-byte matches and records candidate distances in `short_dist[]`; when N = 4 or N = 5, Pass 3 consumes only Pass 2 matches without `ht3` or `short_dist[]`.
+  * *Zstandard:* 2-state DP tracking match-ending (`dp_M`, match lengths N..34) and literal-run (`dp_L`, run lengths 0..128) states separately to model non-linear literal-length FSE costs, writing 1 transition-flag byte per position into `best_dp_bytes[]`. When N = 3, Pass 3 additionally probes an inline 1-slot 3-byte hash table (`ht3`, 8 B–64 MiB via `ht3_bits`, default 64 KiB) across the full `dict_size` window to find 3–8-byte matches and records candidate distances in `short_dist[]`; when N = 4 or N = 5, Pass 3 consumes only Pass 2 matches without `ht3` or `short_dist[]`.
 * **Pass 4 — Traceback, entropy encoding, and adaptive price updates** ([deflate_pipeline.c](../lib/deflate/deflate_pipeline.c), [zstd_pipeline.c](../lib/zstd/zstd_pipeline.c), *once per block; traceback 1 iteration per chosen token*): Walks `best_dp_bytes[]` backward from the end of the block to reconstruct the winning token sequence (recovering match offsets from `blk_matches`, and for Zstandard with N = 3 also checking `short_dist[]` for matches of length ≤ 8), entropy-encodes the block, and refreshes Pass 3's symbol price tables for the next block:
   * *DEFLATE (`bulatlz_deflate_pipeline`):* Block 0 uses RFC 1951 Static Huffman prices; subsequent blocks update `bulatlz_opt_parser_prices` from the exact canonical Huffman code lengths produced by `bulatlz_deflate_block_encoder` (libdeflate backend), emitting a raw RFC 1951 DEFLATE stream.
   * *Zstandard (`bulatlz_zstd_pipeline`):* Block 0 uses RFC 8878 predefined default FSE weights; subsequent blocks update the 4-alphabet `bulatlz_opt_parser_zstd_prices` tables (literals, literal lengths, match lengths, offsets) with 2× frequency decay (`(f >> 1) + (f & 1)`) and encode blocks incrementally via `bzs_encode_block()` (libzstd backend, persistent repeat Huffman/FSE tables, no repcodes), emitting a standard RFC 8878 .zst frame.

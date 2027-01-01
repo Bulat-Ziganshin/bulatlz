@@ -3,9 +3,9 @@
 //
 // ISA-independent unit tests for blz CLI modules (cli/levels.hpp, cli/options.hpp, cli/bench.hpp, cli/io.hpp, cli/runner.hpp).
 // Test index:
-//   - test_level_presets          : calibrated Zstd/DEFLATE level tables (-8..-15) and default checksum flags
-//   - test_small_file_downsizing  : auto dict/hash downsizing, chain-override budget, wlog clamping, 2/4 GiB limits
-//   - test_option_parsing         : short/long flags, --zstd=/--blz= overrides, -C/--no-check & -c/--rm, version labels, error cases
+//   - test_level_presets          : calibrated Zstd/DEFLATE level tables (-8..-15), ht3_bits, and default checksum flags
+//   - test_small_file_downsizing  : auto dict/hash/ht3 downsizing, chain-override budget, params_equal, wlog clamping, 2/4 GiB limits
+//   - test_option_parsing         : short/long flags, --zstd=/--blz= overrides (incl. ht3/ht3Log/ht3Bits), -C/--no-check & -c/--rm, version labels, error cases
 //   - test_bench_parsing_and_plan : -b/-e/-i/-B/-S parsing and benchmark level deduplication / out-of-range filtering
 //   - test_utf8_display_formatting: 17-column UTF-8 tail truncation & width calculation (Cyrillic, CJK, combining)
 //   - test_io_helpers             : RawBuffer, size limits, O_EXCL/is_regular, finalize/interrupt, null sink, remove_file_status, symlinks/junctions, POSIX FIFO
@@ -82,6 +82,7 @@ void test_level_presets() {
         assert(p.fast_match_len == 32u);
         assert(p.parser_k == 3u);
         assert(p.content_checksum == 1u);
+        assert(p.ht3_bits == 14u);
     }
 
     // DEFLATE levels 8..15 on 100 KB input
@@ -111,6 +112,7 @@ void test_level_presets() {
         assert(p.fast_match_len == 32u);
         assert(p.parser_k == 3u);
         assert(p.content_checksum == 0u);
+        assert(p.ht3_bits == 0u);
     }
 }
 
@@ -122,20 +124,42 @@ void test_small_file_downsizing() {
     assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, empty_ov, 0u, true, p, err));
     assert(p.dict_size == 1u);
     assert(p.hash_bits == 1u);
+    assert(p.ht3_bits == 1u);
 
     assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, empty_ov, 10240u, true, p, err));
     assert(p.dict_size == 10240u);
     assert(p.hash_bits == 10u);
+    assert(p.ht3_bits == 14u);
     assert(blz::cli::hash_table_bytes(p.hash_bits, p.chain_len) == (256ULL << 10));
 
     assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, empty_ov, 1ULL << 20, true, p, err));
     assert(p.dict_size == (1u << 20));
     assert(p.hash_bits == 16u);
+    assert(p.ht3_bits == 14u);
     assert(blz::cli::hash_table_bytes(p.hash_bits, p.chain_len) == (16ULL << 20));
 
     assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, empty_ov, 4ULL << 20, true, p, err));
     assert(p.dict_size == (4u << 20));
     assert(p.hash_bits == 18u);
+    assert(p.ht3_bits == 14u);
+
+    // Zstd small-file ht3_bits downsizing thresholds (DEFLATE stays 0)
+    {
+        struct Ht3Case { uint64_t sz; uint32_t exp; };
+        const Ht3Case cases[] = {
+            {0u, 1u}, {1u, 10u}, {1024u, 10u}, {1025u, 11u}, {2048u, 11u},
+            {2049u, 12u}, {4096u, 12u}, {4097u, 13u}, {8192u, 13u},
+            {8193u, 14u}, {16383u, 14u}, {16384u, 14u},
+        };
+        for (const Ht3Case& c : cases) {
+            assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 8, empty_ov, c.sz, true, p, err));
+            assert(p.ht3_bits == c.exp);
+            assert(blz::cli::resolve_params(BULATLZ_CODEC_DEFLATE, 8, empty_ov, c.sz, true, p, err));
+            assert(p.ht3_bits == 0u);
+        }
+        assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 8, empty_ov, 0u, false, p, err));
+        assert(p.ht3_bits == 14u);
+    }
 
     // Explicit overrides must NOT be downsized for small files
     blz::cli::ParamOverrides ov{};
@@ -143,9 +167,28 @@ void test_small_file_downsizing() {
     ov.dict_bytes = 2ULL << 20;
     ov.hash_kind  = blz::cli::HashOverrideKind::bytes;
     ov.hash_value = 16ULL << 20;
+    ov.ht3_kind   = blz::cli::Ht3OverrideKind::bytes;
+    ov.ht3_value  = 256ULL << 10;
     assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, ov, 100u, true, p, err));
     assert(p.dict_size == (2u << 20));
     assert(blz::cli::hash_table_bytes(p.hash_bits, p.chain_len) == (16ULL << 20));
+    assert(p.ht3_bits == 16u);
+    assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, ov, 0u, true, p, err));
+    assert(p.ht3_bits == 16u);
+
+    ov.ht3_kind  = blz::cli::Ht3OverrideKind::bits;
+    ov.ht3_value = 18u;
+    assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, ov, 0u, true, p, err));
+    assert(p.ht3_bits == 18u);
+
+    // params_equal() accounts for ht3_bits
+    {
+        bulatlz::Params a = p;
+        bulatlz::Params b = p;
+        assert(blz::cli::params_equal(a, b));
+        b.ht3_bits = 14u;
+        assert(!blz::cli::params_equal(a, b));
+    }
 
     // Overriding chain_len without overriding hash preserves the level's byte budget (including downsized)
     {
@@ -367,6 +410,39 @@ void test_option_parsing() {
     assert(p.dict_size == (1u << 20));
     assert(blz::cli::hash_table_bytes(p.hash_bits, p.chain_len) == (4ULL << 20));
 
+    // Zstd Pass 3 ht3 / ht3Log / ht3Bits overrides (case-insensitive, rounding, last wins, mml=5 allowed)
+    {
+        struct Ht3OptCase { std::vector<std::string> args; uint32_t exp_bits; uint32_t exp_mml; };
+        const std::vector<Ht3OptCase> cases = {
+            {{"--zstd=ht3=1"}, 1u, 3u},
+            {{"--zstd=ht3=8b"}, 1u, 3u},
+            {{"--zstd=ht3=11b"}, 1u, 3u},
+            {{"--zstd=ht3=12b"}, 2u, 3u},
+            {{"--zstd=ht3=4099"}, 10u, 3u},
+            {{"--zstd=ht3=4100"}, 11u, 3u},
+            {{"--zstd=ht3=65536"}, 14u, 3u},
+            {{"--zstd=ht3=64k"}, 14u, 3u},
+            {{"--zstd=ht3=100k"}, 15u, 3u},
+            {{"--zstd=HT3=256KiB"}, 16u, 3u},
+            {{"--zstd=ht3=16^"}, 14u, 3u},
+            {{"--zstd=ht3=64m"}, 24u, 3u},
+            {{"--zstd=ht3Log=1"}, 1u, 3u},
+            {{"--zstd=HT3LOG=18"}, 18u, 3u},
+            {{"--zstd=ht3Bits=24"}, 24u, 3u},
+            {{"--zstd=ht3bits=10"}, 10u, 3u},
+            {{"--blz=ht3=128k"}, 15u, 3u},
+            {{"--zstd=ht3=64k,ht3Log=18"}, 18u, 3u},
+            {{"--zstd=ht3Log=18,ht3=16k"}, 12u, 3u},
+            {{"--zstd=ht3=256k", "--blz=ht3Bits=12"}, 12u, 3u},
+            {{"--zstd=mml=5,ht3=256k"}, 16u, 5u},
+        };
+        for (const Ht3OptCase& c : cases) {
+            assert(parse_vec(c.args, opts, err));
+            assert(blz::cli::resolve_params(opts.codec, opts.level, opts.overrides, 100u, true, p, err));
+            assert(p.ht3_bits == c.exp_bits && p.min_match_len == c.exp_mml);
+        }
+    }
+
     // --ultra, -C / --check, and --no-check (last flag wins)
     assert(parse_vec({"--ultra", "--no-check", "-12", "f"}, opts, err));
     assert(opts.action == blz::cli::Action::compress && opts.level == 12);
@@ -466,6 +542,9 @@ void test_option_parsing() {
         {"--format=gzip", "f"}, {"--zstd="}, {"--zstd=w=8,"}, {"--zstd=w=12"},
         {"--zstd=slog=6"}, {"--zstd=mml=2"}, {"--zstd=mml=6"}, {"--zstd=M=48"}, {"--zstd=k=6"},
         {"--zstd=unknown=1"}, {"--zstd=d=0b"}, {"--zstd=d=4x"}, {"-o"},
+        {"--zstd=ht3=0"}, {"--zstd=ht3=0b"}, {"--zstd=ht3=0k"}, {"--zstd=ht3=4x"}, {"--zstd=ht3="},
+        {"--zstd=ht3Log=0"}, {"--zstd=ht3Log=25"}, {"--zstd=ht3Bits=0"}, {"--zstd=ht3Bits=25"},
+        {"--zstd=ht3Bits=abc"},
         {"-", "-"}, {"-", "-", "-o", "out.zst"}, {"a.bin", "-", "b.bin", "-"},
         {"-b", "-", "-"}, {"--show-default-cparams", "-", "-"},
     };
@@ -494,6 +573,10 @@ void test_option_parsing() {
         {"--zstd=mml=3", "--deflate"}, {"--zstd=b=256k"},
         {"--zstd=w=32,hlog=5"}, {"--zstd=w=32,hb=28"},
         {"--zstd=m=48,M=64"}, {"--zstd=h=64g"},
+        {"--zstd=ht3=65m"}, {"--zstd=ht3=67108865"}, {"--zstd=ht3=1g"}, {"--zstd=ht3=27^"},
+        {"--deflate", "--blz=ht3=64k"}, {"--zstd=ht3=64k", "--deflate"},
+        {"--deflate", "--zstd=ht3Log=14"}, {"--zstd=ht3Bits=14", "--format=deflate"},
+        {"--deflate", "-b8", "--blz=ht3=64k"},
     };
     for (const auto& args : bad_resolve_cases) {
         assert(parse_vec(args, opts, err));
@@ -596,6 +679,11 @@ void test_bench_parsing_and_plan() {
     assert(blz::cli::build_bench_level_plan(opts, {100000000u}, plan, err));
     assert((extract_levels(plan) == std::vector<int>{8}));
     assert((extract_dups(plan) == std::vector<int>{9, 10, 11, 12, 13, 14, 15}));
+
+    assert(parse_vec({"-b8", "-e15", "--zstd=d=4m,h=16m,w=16,ht3=256k"}, opts, err));
+    assert(blz::cli::build_bench_level_plan(opts, {100u}, plan, err));
+    assert((extract_levels(plan) == std::vector<int>{8}));
+    assert(plan.entries[0].chunk_params[0].ht3_bits == 16u);
 
     assert(parse_vec({"--deflate", "-b1", "-e22"}, opts, err));
     assert(blz::cli::build_bench_level_plan(opts, {100000u}, plan, err));

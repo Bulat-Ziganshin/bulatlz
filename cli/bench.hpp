@@ -377,7 +377,10 @@ inline bool build_level_jobs(const Options&         opts,
         const BenchChunk&      ch = workload.chunks[c];
         const bulatlz::Params& cp = entry.chunk_params[c];
 
-        const uint64_t tb         = hash_table_bytes(cp.hash_bits, cp.chain_len);
+        const uint64_t ht3_tb     = (cp.codec == BULATLZ_CODEC_ZSTD && cp.min_match_len == 3u)
+                                        ? ht3_table_bytes(cp.ht3_bits)
+                                        : 0u;
+        const uint64_t tb         = hash_table_bytes(cp.hash_bits, cp.chain_len) + ht3_tb;
         const bool     is_primary = (tb >= max_table);
         if (is_primary) {
             max_table          = tb;
@@ -899,6 +902,11 @@ inline bool bench_workload(const Options&            opts,
             const uint64_t         table_bytes = hash_table_bytes(p.hash_bits, p.chain_len);
             const uint32_t         slog        = chain_log2(p.chain_len);
             const uint32_t         hlog        = p.hash_bits + slog;
+            const std::string      ht3_tag     = (p.codec == BULATLZ_CODEC_ZSTD
+                                                  && p.min_match_len == 3u
+                                                  && p.ht3_bits > 0u)
+                                                     ? (" ht3=" + format_bytes_human(ht3_table_bytes(p.ht3_bits)))
+                                                     : std::string();
             const char* const      csum_tag    = (p.codec == BULATLZ_CODEC_ZSTD)
                                                      ? ((p.content_checksum != 0u) ? " xxh64" : " no-check")
                                                      : "";
@@ -921,12 +929,13 @@ inline bool bench_workload(const Options&            opts,
             }
 
             utf8_fprintf(stderr,
-                         "  [%s -%d | dict=%s hash=%s (hb=%u,hlog=%u) W=%u N=%u blk=%s M=%u K=%u%s | "
+                         "  [%s -%d | dict=%s hash=%s (hb=%u,hlog=%u)%s W=%u N=%u blk=%s M=%u K=%u%s | "
                          "%s, %s | %u round(s), %s run(s), best %.4f s, total %.2f s]\n",
                          codec_name(p.codec), entry.level,
                          format_bytes_human(p.dict_size).c_str(),
                          format_bytes_human(table_bytes).c_str(),
                          p.hash_bits, hlog,
+                         ht3_tag.c_str(),
                          p.chain_len, p.min_match_len,
                          format_bytes_human(p.block_size).c_str(),
                          p.fast_match_len, p.parser_k,

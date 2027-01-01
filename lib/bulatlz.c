@@ -85,6 +85,7 @@ BULATLZ_API bulatlz_status bulatlz_params_init_default(bulatlz_params* params, b
     params->fast_match_len   = spec->default_fast_match_len;
     params->parser_k         = spec->default_parser_k;
     params->content_checksum = 0u;
+    params->ht3_bits         = spec->default_ht3_bits;
     return BULATLZ_OK;
 }
 
@@ -97,6 +98,7 @@ BULATLZ_API bulatlz_status bulatlz_params_init_level(bulatlz_params* params,
     const bulatlz_level_preset* preset;
     uint32_t                    dict_size;
     uint32_t                    hash_bits;
+    uint32_t                    ht3_bits = 0u;
 
     if (params == NULL) {
         return BULATLZ_ERR_INVALID_ARG;
@@ -132,6 +134,19 @@ BULATLZ_API bulatlz_status bulatlz_params_init_level(bulatlz_params* params,
         hash_bits = bulatlz_calc_hash_bits(preset->hash_bytes, preset->chain_len);
     }
 
+    if (preset->ht3_bits != 0u) {
+        if (src_size == 0u) {
+            ht3_bits = BULATLZ_OPT_ZSTD_HT3_MIN_BITS;
+        } else if (src_size != BULATLZ_CONTENTSIZE_UNKNOWN &&
+                   src_size < ((uint64_t)1u << preset->ht3_bits)) {
+            const uint64_t floor_sz    = (src_size > 1024u) ? src_size : 1024u;
+            const uint32_t scaled_bits = bulatlz_ctz64(bulatlz_next_pow2(floor_sz));
+            ht3_bits                   = (scaled_bits < preset->ht3_bits) ? scaled_bits : preset->ht3_bits;
+        } else {
+            ht3_bits = preset->ht3_bits;
+        }
+    }
+
     params->codec            = (uint32_t)codec;
     params->pass             = (uint32_t)BULATLZ_PASS_ENCODE;
     params->isa              = (uint32_t)BULATLZ_ISA_AUTO;
@@ -144,6 +159,7 @@ BULATLZ_API bulatlz_status bulatlz_params_init_level(bulatlz_params* params,
     params->fast_match_len   = spec->default_fast_match_len;
     params->parser_k         = spec->default_parser_k;
     params->content_checksum = 0u;
+    params->ht3_bits         = ht3_bits;
     return BULATLZ_OK;
 }
 

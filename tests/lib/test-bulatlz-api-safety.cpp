@@ -4,11 +4,11 @@
 // Public C++11 API concurrency, alignment, large multi-block, and hardware guard-page safety tests
 // (strictly isolated to include/).
 // Test index:
-//   - test_multithreaded_compress          : 4 concurrent threads compressing DEFLATE/Zstd with cross-codec reuse
+//   - test_multithreaded_compress          : 4 concurrent threads compressing DEFLATE/Zstd (incl. N=3 ht3_bits) with cross-codec reuse
 //   - test_unaligned_and_large_multiblock  : unaligned +1/+3/+7 src/dst & multi-step slices (pass 1..4) and >128 KiB blocks
 //   - test_guard_page_overrun_and_dst_bounds: PAGE_NOACCESS / PROT_NONE guard pages flush before buf[0] (virtual-base
-//                                             & Pass 2 prefetch safety), after src (src_overrun == 0 and partial/128),
-//                                             and after dst+dst_cap across single-shot and multi-step streaming
+//                                             & Pass 2 prefetch safety), after src (src_overrun == 0 and partial/128,
+//                                             incl. Zstd N=3 ht3_bits {1, 14, 18}), and after dst+dst_cap across single/multi-step
 
 #include <algorithm>
 #include <atomic>
@@ -85,6 +85,10 @@ void test_multithreaded_compress() {
             w.params.parser_k       = configs[t].parser_k;
             if (codecs[s] == BULATLZ_CODEC_ZSTD) {
                 w.params.dict_size = 65536u;
+                if (t == 0u || t == 2u) {
+                    w.params.min_match_len = 3u;
+                    w.params.ht3_bits      = (t == 0u) ? 10u : 18u;
+                }
             }
 
             w.payload = make_text_like(configs[t].payload_size + static_cast<size_t>(s) * 2048u,
@@ -712,6 +716,10 @@ void test_guard_page_overrun_and_dst_bounds() {
                             p.dict_size       = 4096u;
                             p.block_size      = 4096u;
                             p.hash_bits       = 8u;
+                            if (codecs[ci] == BULATLZ_CODEC_ZSTD && ns[ni] == 3u) {
+                                static const uint32_t kHt3Bits[3] = {1u, 14u, 18u};
+                                p.ht3_bits                        = kHt3Bits[wi];
+                            }
                             const size_t ov   = ov_modes[omi];
 
                             // Exact-fit chunk size: prefix_size + chunk_sz + ov == sand_cap ->
@@ -809,6 +817,10 @@ void test_guard_page_overrun_and_dst_bounds() {
                             p.dict_size       = 4096u;
                             p.block_size      = 4096u;
                             p.hash_bits       = 8u;
+                            if (codecs[ci] == BULATLZ_CODEC_ZSTD && ns[ni] == 3u) {
+                                static const uint32_t kHt3Bits[3] = {1u, 14u, 18u};
+                                p.ht3_bits                        = kHt3Bits[wi];
+                            }
 
                             // 2a) Single final tiny chunk after 4096 B external prefix, 0 B overrun
                             for (size_t ti = 0u; ti < sizeof(tiny_chunk_sizes) / sizeof(tiny_chunk_sizes[0]); ++ti) {

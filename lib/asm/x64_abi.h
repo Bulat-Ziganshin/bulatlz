@@ -323,11 +323,22 @@ uint64_t bulatlz_asm_opt_parser_deflate_k5_avx2(bulatlz_opt_parser_ctx* ctx);
  * ============================================================================= */
 
 #define BULATLZ_HASH3_K32                 0x35A7BD00u /* (506832829u << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32) */
-#define BULATLZ_OPT_ZSTD_HT3_BITS         14u
-#define BULATLZ_OPT_ZSTD_HT3_ENTRIES      (1u << BULATLZ_OPT_ZSTD_HT3_BITS) /* 16384 */
-#define BULATLZ_OPT_ZSTD_HT3_BYTES        (BULATLZ_OPT_ZSTD_HT3_ENTRIES * (uint32_t)sizeof(uint32_t)) /* 65536 (64 KiB) */
-#define BULATLZ_OPT_ZSTD_HT3_SHIFT        (32u - BULATLZ_OPT_ZSTD_HT3_BITS) /* 18 */
+#define BULATLZ_OPT_ZSTD_HT3_MIN_BITS     1u          /* 2 slots (8 B) */
+#define BULATLZ_OPT_ZSTD_HT3_MAX_BITS     24u         /* 16,777,216 slots (64 MiB; exact 3-byte bijection) */
+#define BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS 14u         /* 16,384 slots (64 KiB) */
 #define BULATLZ_OPT_ZSTD_SHORT_MAX_LEN    8u
+
+static inline uint32_t bulatlz_opt_zstd_ht3_entries(uint32_t ht3_bits) {
+    return 1u << ht3_bits;
+}
+
+static inline uint64_t bulatlz_opt_zstd_ht3_bytes(uint32_t ht3_bits) {
+    return (uint64_t)sizeof(uint32_t) << ht3_bits;
+}
+
+static inline uint32_t bulatlz_opt_zstd_ht3_shift(uint32_t ht3_bits) {
+    return 32u - ht3_bits;
+}
 
 #define BULATLZ_OPT_ZSTD_MIN_LEN          3u
 #define BULATLZ_OPT_ZSTD_MAX_LEN          34u          /* Covers all 32 direct Zstd ML_Code 0..31 */
@@ -411,7 +422,8 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, _pad)         == 
  *      ignored by pure `k{3,4,5}` kernels) when `pos_start < pos_end`:
  *        - `[src + pos_start .. src + pos_end + 7)` MUST resolve to readable memory (8-byte qword
  *          reads at each position; zero overrun past `logical_end` when `pos_end <= logical_end - 7`).
- *        - `ht3` must point to a writable array of `BULATLZ_OPT_ZSTD_HT3_ENTRIES` (16384) `uint32_t`
+ *        - `ht3_shift` MUST equal `32 - ht3_bits` in `[8 .. 31]` (`ht3_bits` in `[1 .. 24]`).
+ *        - `ht3` must point to a writable array of `1u << (32 - ht3_shift)` `uint32_t`
  *          entries storing `match_pos + 1` (`0` = empty); every non-zero entry with
  *          `1 <= cur_pos - match_pos <= short_max_dist` MUST satisfy `match_pos < cur_pos` and have
  *          `[src + match_pos .. src + match_pos + 8)` readable.
@@ -438,11 +450,13 @@ typedef struct bulatlz_opt_parser_zstd_ctx {
     uint32_t                              short_max_dist; /* +76:  s3 only: max allowed short-match distance (0 .. 0x80000000) */
     uint32_t                              dp[32];         /* +80:  in/out Modulo-2 dp_M[pos+2 .. pos+33] (128 B) */
     uint8_t*                              best_flags;     /* +208: out: best_flags[pos_end - pos_start] */
-    uint32_t*                             ht3;            /* +216: s3 only: 16384-entry 3B hash table storing pos + 1 (0 = empty) */
+    uint32_t*                             ht3;            /* +216: s3 only: (1 << (32 - ht3_shift))-entry 3B hash table storing pos + 1 (0 = empty) */
     uint32_t*                             short_dist;     /* +224: s3 only: out short_dist[pos_end - pos_start] (0 = invalid) */
+    uint32_t                              ht3_shift;      /* +232: s3 only: 32 - ht3_bits in [8 .. 31] */
+    uint32_t                              _pad;           /* +236: explicit alignment padding */
 } bulatlz_opt_parser_zstd_ctx;
 
-BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_zstd_ctx) == 232u, "bulatlz_opt_parser_zstd_ctx size mismatch with lib/asm/x64_abi.inc");
+BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_zstd_ctx) == 240u, "bulatlz_opt_parser_zstd_ctx size mismatch with lib/asm/x64_abi.inc");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, src)            == 0u,   "bulatlz_opt_parser_zstd_ctx.src offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, match_cur)      == 8u,   "bulatlz_opt_parser_zstd_ctx.match_cur offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, match_pos)      == 16u,  "bulatlz_opt_parser_zstd_ctx.match_pos offset mismatch");
@@ -461,6 +475,8 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, dp)             == 8
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, best_flags)     == 208u, "bulatlz_opt_parser_zstd_ctx.best_flags offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, ht3)            == 216u, "bulatlz_opt_parser_zstd_ctx.ht3 offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, short_dist)     == 224u, "bulatlz_opt_parser_zstd_ctx.short_dist offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, ht3_shift)      == 232u, "bulatlz_opt_parser_zstd_ctx.ht3_shift offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, _pad)           == 236u, "bulatlz_opt_parser_zstd_ctx._pad offset mismatch");
 
 typedef uint64_t (*bulatlz_opt_parser_zstd_kernel_fn)(bulatlz_opt_parser_zstd_ctx* ctx);
 

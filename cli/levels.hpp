@@ -22,6 +22,9 @@ static constexpr int kBenchMinLevel = 1;
 static constexpr int kBenchMaxLevel = 22;
 
 static constexpr uint64_t kMaxHashTableBytes = uint64_t{32} << 30; // 32 GiB Pass 1 limit
+static constexpr uint32_t kMinHt3Bits        = 1u;
+static constexpr uint32_t kMaxHt3Bits        = 24u;
+static constexpr uint64_t kMaxHt3Bytes       = uint64_t{64} << 20; // 64 MiB (2^24 x 4 B)
 static constexpr uint32_t kMaxZstdBlockBytes = 131072u;
 static constexpr uint32_t kMaxDeflateBlock   = (1u << 22) - 2u;
 static constexpr uint32_t kMaxDeflateDict    = 32768u;
@@ -40,6 +43,12 @@ enum class HashOverrideKind {
     bytes,    // h / hash: total hash table budget in bytes
     slot_log, // hlog / hashLog: log2 of total hash table slots (rows * W)
     row_bits  // hb / hashBits: direct bulatlz_params.hash_bits (log2 of rows)
+};
+
+enum class Ht3OverrideKind {
+    none,
+    bytes, // ht3: Pass 3 3-byte hash table budget in bytes
+    bits   // ht3Log / ht3Bits: direct bulatlz_params.ht3_bits (log2 of entries)
 };
 
 enum class ChecksumMode {
@@ -64,6 +73,8 @@ struct ParamOverrides {
     uint64_t         dict_bytes     = 0u;
     HashOverrideKind hash_kind      = HashOverrideKind::none;
     uint64_t         hash_value     = 0u;
+    Ht3OverrideKind  ht3_kind       = Ht3OverrideKind::none;
+    uint64_t         ht3_value      = 0u;
     bool             has_chain      = false;
     uint32_t         chain_len      = 0u;
     bool             has_min_match  = false;
@@ -190,6 +201,10 @@ inline uint64_t hash_table_bytes(uint32_t hash_bits, uint32_t chain_len) noexcep
     return (uint64_t{1} << hash_bits) * static_cast<uint64_t>(chain_len) * 8u;
 }
 
+inline uint64_t ht3_table_bytes(uint32_t ht3_bits) noexcept {
+    return (ht3_bits > 0u) ? (uint64_t{4} << ht3_bits) : 0u;
+}
+
 inline const char* codec_name(uint32_t codec) noexcept {
     return (codec == BULATLZ_CODEC_DEFLATE) ? "deflate" : "zstd";
 }
@@ -216,6 +231,22 @@ inline bool hash_bytes_to_bits(uint64_t     table_bytes,
         return false;
     }
     out_bits = hb;
+    return true;
+}
+
+inline bool ht3_bytes_to_bits(uint64_t table_bytes, uint32_t& out_bits, std::string& err) {
+    if (table_bytes > kMaxHt3Bytes) {
+        err = "ht3 table size exceeds 64 MiB limit";
+        return false;
+    }
+    const uint64_t raw_entries = std::max<uint64_t>(table_bytes / 4u, 2u);
+    const uint64_t entries     = next_pow2(raw_entries);
+    const uint32_t bits        = log2_floor(entries);
+    if (bits < kMinHt3Bits || bits > kMaxHt3Bits) {
+        err = "ht3 table size exceeds 64 MiB limit";
+        return false;
+    }
+    out_bits = bits;
     return true;
 }
 
@@ -357,6 +388,36 @@ inline bool resolve_params(bulatlz::Codec        codec,
             break;
     }
 
+    uint32_t ht3_bits = 0u;
+    if (codec == BULATLZ_CODEC_DEFLATE) {
+        if (ov.ht3_kind != Ht3OverrideKind::none) {
+            err = "ht3 / ht3Log / ht3Bits are only supported for Zstd";
+            return false;
+        }
+        ht3_bits = 0u;
+    } else {
+        switch (ov.ht3_kind) {
+            case Ht3OverrideKind::bits:
+                if (ov.ht3_value < kMinHt3Bits || ov.ht3_value > kMaxHt3Bits) {
+                    err = "ht3Log / ht3Bits must be in " + std::to_string(kMinHt3Bits)
+                        + ".." + std::to_string(kMaxHt3Bits);
+                    return false;
+                }
+                ht3_bits = static_cast<uint32_t>(ov.ht3_value);
+                break;
+
+            case Ht3OverrideKind::bytes:
+                if (!ht3_bytes_to_bits(ov.ht3_value, ht3_bits, err)) {
+                    return false;
+                }
+                break;
+
+            case Ht3OverrideKind::none:
+                ht3_bits = base.ht3_bits;
+                break;
+        }
+    }
+
     if (codec == BULATLZ_CODEC_DEFLATE && ov.checksum == ChecksumMode::enabled) {
         err = "content checksums (-C / --check) are not supported with raw --deflate streams";
         return false;
@@ -376,6 +437,7 @@ inline bool resolve_params(bulatlz::Codec        codec,
     const bool want_checksum = (ov.checksum == ChecksumMode::enabled)
                             || (ov.checksum == ChecksumMode::auto_default && default_checksum);
     out.content_checksum = (codec == BULATLZ_CODEC_ZSTD && want_checksum) ? 1u : 0u;
+    out.ht3_bits         = ht3_bits;
     return true;
 }
 
@@ -391,7 +453,8 @@ inline bool params_equal(const bulatlz::Params& a, const bulatlz::Params& b) noe
         && a.chain_len == b.chain_len
         && a.fast_match_len == b.fast_match_len
         && a.parser_k == b.parser_k
-        && a.content_checksum == b.content_checksum;
+        && a.content_checksum == b.content_checksum
+        && a.ht3_bits == b.ht3_bits;
 }
 
 /*

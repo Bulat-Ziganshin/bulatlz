@@ -16,6 +16,10 @@ int main() {
     }
 
     const auto   p   = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
+    if (p.ht3_bits != 0u) {
+        std::fprintf(stderr, "consumer_cxx: unexpected DEFLATE ht3_bits\n");
+        return 6;
+    }
     const size_t ov  = bulatlz::recommended_input_overrun(p);
     const size_t cap = bulatlz::compress_bound(p, 1024u);
     if (cap == 0u) {

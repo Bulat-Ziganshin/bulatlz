@@ -50,8 +50,9 @@ struct Options {
     double   freq_divisor   = 2.0;        // -f (optimal parser frequency decay divisor)
     uint32_t max_overrun    = lz::engine::overrun_for(256);
     uint32_t asm_pass       = 0;          // -pass<N> (0=off, 1=Pass1, 2=Pass1..2, 3=Pass1..3, 4=full encode)
-    uint32_t pass2_fast_len = 32;         // -x (ASM Pass 2 fast compare width: 32 or 64)
-    uint32_t opt_parser_k   = 3;          // -k (ASM Pass 3 inline matches per position: 3, 4, or 5)
+    uint32_t pass2_fast_len       = 32;         // -x (ASM Pass 2 fast compare width: 32 or 64)
+    uint32_t opt_parser_k         = 3;          // -k (ASM Pass 3 inline matches per position: 3, 4, or 5)
+    uint64_t opt_parser_ht3_bytes = 0;          // -ht3 (ASM Zstd Pass 3 short-match table bytes; 0 = default 64 KiB)
     bool     deflate_codec  = false;      // enabled implicitly by -o without -zstd (real raw RFC 1951 DEFLATE)
     bool     zstd_codec     = false;      // -zstd: use Zstd price model (and libzstd encoder with -o)
     const char* output_filename = nullptr; // -o<file> (output raw DEFLATE or .zst stream file)
@@ -86,6 +87,7 @@ inline void print_usage(const char* prog) {
         "  -o<file>   write compressed stream to <file> (DEFLATE by default, or .zst with -zstd)\n"
         "  -x<N>      ASM Pass 2 fast compare width M: 32 or 64 (default: 32)\n"
         "  -k<N>      ASM Pass 3 inline matches per position K: 3, 4, or 5 (default: 3)\n"
+        "  -ht3<S>    ASM Zstd Pass 3 short-match table size, rounded to 2^N (default: 64k, max: 64m; bare N means 2^N)\n"
         , prog);
 }
 
@@ -419,6 +421,23 @@ inline ParseStatus parse(int argc, char** argv, Options& opts) {
             }
             if (std::strcmp(arg, "-zstd") == 0) {
                 opts.zstd_codec = true;
+                continue;
+            }
+            if (std::strncmp(arg, "-ht3", 4) == 0) {
+                const char* ht3_str = arg + 4;
+                if (*ht3_str == '\0' && i + 1 < argc) {
+                    ht3_str = argv[++i];
+                }
+                const char* p = ht3_str;
+                uint64_t bytes = 0;
+                if (!parse_byte_size(p, "-ht3", bytes, '^', 1, false)) {
+                    return ParseStatus::error;
+                }
+                if (bytes > (64ULL << 20)) {
+                    std::fprintf(stderr, "Error: invalid value for -ht3: '%s' (maximum 64 MiB)\n", ht3_str);
+                    return ParseStatus::error;
+                }
+                opts.opt_parser_ht3_bytes = bytes;
                 continue;
             }
             const char* val_str = arg + 2;

@@ -14,8 +14,9 @@ static const bulatlz_codec_spec k_zstd_spec = {
     (uint32_t)BZS_MAX_BLOCK_SIZE, /* default_block_size (128 KiB) */
     8u,                           /* default_chain_len */
     32u,                          /* default_fast_match_len */
-    3u,                           /* default_parser_k */
-    (1u << 20),                   /* default_hash_budget (1 MiB) */
+    3u,                                /* default_parser_k */
+    BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS, /* default_ht3_bits (14 = 64 KiB) */
+    (1u << 20),                        /* default_hash_budget (1 MiB) */
     true,                         /* hash_budget_scales_with_dict */
     BULATLZ_ZSTD_MAX_DICT_SIZE,   /* max_dict_size (2 GiB) */
     false,                        /* dict_limit_pass4_only */
@@ -37,22 +38,22 @@ static const bulatlz_codec_spec k_zstd_spec = {
  * equal-or-smaller match-finder table memory.
  */
 static const bulatlz_level_preset k_zstd_level_presets[BULATLZ_NUM_LEVELS] = {
-    /* 8:  2 MiB dict,  4 MiB table, W=8  (hash_bits=16, hlog=19) */
-    {2u << 20, (uint64_t)4u  << 20,  8u},
-    /* 9:  4 MiB dict,  8 MiB table, W=8  (hash_bits=17, hlog=20) */
-    {4u << 20, (uint64_t)8u  << 20,  8u},
-    /* 10: 4 MiB dict, 16 MiB table, W=8  (hash_bits=18, hlog=21) */
-    {4u << 20, (uint64_t)16u << 20,  8u},
-    /* 11: 4 MiB dict, 16 MiB table, W=16 (hash_bits=17, hlog=21) */
-    {4u << 20, (uint64_t)16u << 20, 16u},
-    /* 12: 4 MiB dict, 32 MiB table, W=16 (hash_bits=18, hlog=22) */
-    {4u << 20, (uint64_t)32u << 20, 16u},
-    /* 13: 4 MiB dict, 32 MiB table, W=16 (hash_bits=18, hlog=22) */
-    {4u << 20, (uint64_t)32u << 20, 16u},
-    /* 14: 4 MiB dict, 32 MiB table, W=32 (hash_bits=17, hlog=22) */
-    {4u << 20, (uint64_t)32u << 20, 32u},
-    /* 15: 4 MiB dict, 64 MiB table, W=32 (hash_bits=18, hlog=23) */
-    {4u << 20, (uint64_t)64u << 20, 32u}
+    /* 8:  2 MiB dict,  4 MiB table, W=8  (hash_bits=16, hlog=19, ht3=64 KiB) */
+    {2u << 20, (uint64_t)4u  << 20,  8u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    /* 9:  4 MiB dict,  8 MiB table, W=8  (hash_bits=17, hlog=20, ht3=64 KiB) */
+    {4u << 20, (uint64_t)8u  << 20,  8u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    /* 10: 4 MiB dict, 16 MiB table, W=8  (hash_bits=18, hlog=21, ht3=64 KiB) */
+    {4u << 20, (uint64_t)16u << 20,  8u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    /* 11: 4 MiB dict, 16 MiB table, W=16 (hash_bits=17, hlog=21, ht3=64 KiB) */
+    {4u << 20, (uint64_t)16u << 20, 16u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    /* 12: 4 MiB dict, 32 MiB table, W=16 (hash_bits=18, hlog=22, ht3=64 KiB) */
+    {4u << 20, (uint64_t)32u << 20, 16u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    /* 13: 4 MiB dict, 32 MiB table, W=16 (hash_bits=18, hlog=22, ht3=64 KiB) */
+    {4u << 20, (uint64_t)32u << 20, 16u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    /* 14: 4 MiB dict, 32 MiB table, W=32 (hash_bits=17, hlog=22, ht3=64 KiB) */
+    {4u << 20, (uint64_t)32u << 20, 32u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    /* 15: 4 MiB dict, 64 MiB table, W=32 (hash_bits=18, hlog=23, ht3=64 KiB) */
+    {4u << 20, (uint64_t)64u << 20, 32u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS}
 };
 
 static const uint8_t k_zstd_ll_extra_bits[BULATLZ_ZSTD_NUM_LL_CODES] = {
@@ -465,6 +466,12 @@ static inline bool zstd_use_s3(const bulatlz_resolved_params* p) {
     return (p->min_match_len == 3u);
 }
 
+static inline void zstd_zero_ht3(bulatlz_zstd_pipeline* pipe, size_t bytes) {
+    bulatlz_aligned_buf_zero(&pipe->ht3, bytes);
+    pipe->ht3_dirty        = false;
+    pipe->ht3_zeroed_bytes = bytes;
+}
+
 static size_t zstd_compress_bound(size_t src_size, uint32_t eff_block) {
     return bzs_compress_bound(src_size, eff_block);
 }
@@ -475,20 +482,28 @@ static bulatlz_status zstd_prepare_codec(bulatlz_mf_workspace*          ws,
                                          uint32_t                       max_blk_len) {
     bulatlz_zstd_pipeline* const pipe = (bulatlz_zstd_pipeline*)codec_pipe;
     if (p->pass >= 3u && zstd_use_s3(p) && max_blk_len > 0u) {
-        bool reallocated = false;
+        const size_t ht3_bytes   = (size_t)p->ht3_bytes;
+        bool         reallocated = false;
         if (!bulatlz_aligned_buf_ensure_capacity(&pipe->ht3,
-                                                 BULATLZ_OPT_ZSTD_HT3_BYTES,
-                                                 BULATLZ_CACHELINE_ALIGN,
+                                                 ht3_bytes,
+                                                 BULATLZ_PAGE_ALIGN,
                                                  true,
                                                  &reallocated)) {
-            ws->last_error = "heap allocation failed";
+            pipe->ht3_dirty        = false;
+            pipe->ht3_zeroed_bytes = 0u;
+            ws->last_error         = "heap allocation failed";
             return BULATLZ_ERR_NOMEM;
         }
         if (reallocated) {
-            pipe->ht3_dirty = false;
+            pipe->ht3_dirty        = false;
+            pipe->ht3_zeroed_bytes = ht3_bytes;
         } else if (pipe->ht3_dirty) {
-            bulatlz_aligned_buf_zero(&pipe->ht3, BULATLZ_OPT_ZSTD_HT3_BYTES);
-            pipe->ht3_dirty = false;
+            zstd_zero_ht3(pipe, ht3_bytes);
+        } else if (ht3_bytes > pipe->ht3_zeroed_bytes) {
+            memset(bulatlz_aligned_buf_u8(&pipe->ht3) + pipe->ht3_zeroed_bytes,
+                   0,
+                   ht3_bytes - pipe->ht3_zeroed_bytes);
+            pipe->ht3_zeroed_bytes = ht3_bytes;
         }
         if ((size_t)max_blk_len > pipe->short_dist_cap) {
             uint32_t* sd = (uint32_t*)realloc(pipe->short_dist, (size_t)max_blk_len * sizeof(uint32_t));
@@ -532,10 +547,6 @@ static bulatlz_status zstd_begin_codec(bulatlz_mf_workspace*          ws,
     pipe->frame_started       = false;
     pipe->use_s3              = zstd_use_s3(p);
     pipe->ht3_prev_hashed_end = 0u;
-    if (p->pass >= 3u && pipe->use_s3 && pipe->ht3_dirty && pipe->ht3.ptr != NULL) {
-        bulatlz_aligned_buf_zero(&pipe->ht3, BULATLZ_OPT_ZSTD_HT3_BYTES);
-        pipe->ht3_dirty = false;
-    }
     if (p->pass >= 4u) {
         bulatlz_zstd_adaptive_price_init(&pipe->price_state, &pipe->parser_prices,
                                          p->min_match_len, p->max_match_len);
@@ -558,6 +569,11 @@ static bulatlz_status zstd_begin_codec(bulatlz_mf_workspace*          ws,
 }
 
 #ifdef BULATLZ_HAS_ASM
+
+static inline void zstd_mark_ht3_dirty(bulatlz_zstd_pipeline* pipe) {
+    pipe->ht3_dirty        = true;
+    pipe->ht3_zeroed_bytes = 0u;
+}
 
 static bulatlz_status zstd_ensure_frame_started(bulatlz_mf_workspace*          ws,
                                                 bulatlz_zstd_pipeline*         pipe,
@@ -614,6 +630,7 @@ static bulatlz_status zstd_begin_chunk(bulatlz_mf_workspace*          ws,
 }
 
 static void zstd_ht3_warmup_range(uint32_t*      ht3,
+                                  uint32_t       ht3_shift,
                                   const uint8_t* real_buf,
                                   uint32_t       buf_logical_start,
                                   uint32_t       start_pos,
@@ -622,7 +639,7 @@ static void zstd_ht3_warmup_range(uint32_t*      ht3,
     for (pos = start_pos; pos < end_pos; ++pos) {
         const uint8_t* const pc = real_buf + (pos - buf_logical_start);
         const uint32_t       v3 = (uint32_t)pc[0] | ((uint32_t)pc[1] << 8) | ((uint32_t)pc[2] << 16);
-        const uint32_t       h  = (uint32_t)(v3 * BULATLZ_HASH3_K32) >> BULATLZ_OPT_ZSTD_HT3_SHIFT;
+        const uint32_t       h  = (uint32_t)(v3 * BULATLZ_HASH3_K32) >> ht3_shift;
         ht3[h]                  = pos + 1u;
     }
 }
@@ -691,7 +708,7 @@ static uint64_t zstd_opt_parser_s3_tail_c(bulatlz_opt_parser_zstd_ctx* ctx,
         if (avail >= BULATLZ_OPT_ZSTD_MIN_LEN) {
             const uint8_t* const pc  = real_buf + (pos - buf_logical_start);
             const uint32_t       v3  = (uint32_t)pc[0] | ((uint32_t)pc[1] << 8) | ((uint32_t)pc[2] << 16);
-            const uint32_t       h   = (uint32_t)(v3 * BULATLZ_HASH3_K32) >> BULATLZ_OPT_ZSTD_HT3_SHIFT;
+            const uint32_t       h   = (uint32_t)(v3 * BULATLZ_HASH3_K32) >> ctx->ht3_shift;
             const uint32_t       mp1 = ctx->ht3[h];
             ctx->ht3[h]              = pos + 1u;
             if (mp1 != 0u) {
@@ -834,6 +851,9 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
 
     {
         uint32_t* const ht3         = bulatlz_aligned_buf_u32(&pipe->ht3);
+        const size_t    ht3_bytes   = (size_t)p->ht3_bytes;
+        const uint32_t  ht3_entries = bulatlz_opt_zstd_ht3_entries(p->ht3_bits);
+        const uint32_t  ht3_shift   = p->ht3_shift;
         const uint32_t  ht3_limit   = (runner->logical_end >= BULATLZ_OPT_ZSTD_MIN_LEN)
                                           ? (runner->logical_end - (BULATLZ_OPT_ZSTD_MIN_LEN - 1u))
                                           : 0u;
@@ -841,12 +861,16 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
 
         if (plan->table_action == BULATLZ_TABLE_RESET) {
             if (pipe->ht3_dirty) {
-                bulatlz_aligned_buf_zero(&pipe->ht3, BULATLZ_OPT_ZSTD_HT3_BYTES);
-                pipe->ht3_dirty = false;
+                zstd_zero_ht3(pipe, ht3_bytes);
+            } else if (ht3_bytes > pipe->ht3_zeroed_bytes) {
+                memset(bulatlz_aligned_buf_u8(&pipe->ht3) + pipe->ht3_zeroed_bytes,
+                       0,
+                       ht3_bytes - pipe->ht3_zeroed_bytes);
+                pipe->ht3_zeroed_bytes = ht3_bytes;
             }
             if (ht3_pfx_end > 0u) {
-                zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, 0u, ht3_pfx_end);
-                pipe->ht3_dirty = true;
+                zstd_ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, 0u, ht3_pfx_end);
+                zstd_mark_ht3_dirty(pipe);
             }
             pipe->ht3_prev_hashed_end = ht3_pfx_end;
         } else if (plan->table_action == BULATLZ_TABLE_SHIFT) {
@@ -854,8 +878,8 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
                                            ? pipe->ht3_prev_hashed_end
                                            : plan->buf_logical_start;
             if (ins_start < ht3_pfx_end) {
-                zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
-                pipe->ht3_dirty           = true;
+                zstd_ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
+                zstd_mark_ht3_dirty(pipe);
                 pipe->ht3_prev_hashed_end = ht3_pfx_end;
             }
         } else {
@@ -866,14 +890,14 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
                                              : 0u;
             if (pipe->ht3_dirty && delta > 0u) {
                 uint32_t i;
-                for (i = 0u; i < BULATLZ_OPT_ZSTD_HT3_ENTRIES; ++i) {
+                for (i = 0u; i < ht3_entries; ++i) {
                     const uint32_t v = ht3[i];
                     ht3[i]           = (v > delta) ? (v - delta) : 0u;
                 }
             }
             if (aged_hashed < ht3_pfx_end) {
-                zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, aged_hashed, ht3_pfx_end);
-                pipe->ht3_dirty           = true;
+                zstd_ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, aged_hashed, ht3_pfx_end);
+                zstd_mark_ht3_dirty(pipe);
                 pipe->ht3_prev_hashed_end = ht3_pfx_end;
             } else {
                 pipe->ht3_prev_hashed_end = aged_hashed;
@@ -897,6 +921,7 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
         pipe->parser_ctx.prices         = &pipe->parser_prices;
         pipe->parser_ctx.short_max_dist = (p->dict_size > 1u) ? (p->dict_size - 1u) : 0u;
         pipe->parser_ctx.ht3            = ht3;
+        pipe->parser_ctx.ht3_shift      = ht3_shift;
         bulatlz_reset_opt_parser_zstd_block(&pipe->parser_ctx);
     }
 }
@@ -936,7 +961,7 @@ static uint64_t zstd_run_parser_step(bulatlz_mf_workspace* ws,
             pipe->parser_ctx.best_flags = ws->best_dp_bytes + (pos_start - block_start);
             pipe->parser_ctx.short_dist = pipe->short_dist + (pos_start - block_start);
             cost                        = pipe->p3_fn(&pipe->parser_ctx);
-            pipe->ht3_dirty             = true;
+            zstd_mark_ht3_dirty(pipe);
             if (asm_end > pipe->ht3_prev_hashed_end) {
                 pipe->ht3_prev_hashed_end = asm_end;
             }
@@ -968,7 +993,7 @@ static uint64_t zstd_run_parser_step(bulatlz_mf_workspace* ws,
         if (pos_start < pos_end) {
             const uint32_t hashed = (pos_end < ht3_limit) ? pos_end : ht3_limit;
             if (pos_start < hashed) {
-                pipe->ht3_dirty = true;
+                zstd_mark_ht3_dirty(pipe);
                 if (hashed > pipe->ht3_prev_hashed_end) {
                     pipe->ht3_prev_hashed_end = hashed;
                 }

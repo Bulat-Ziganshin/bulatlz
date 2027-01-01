@@ -177,8 +177,6 @@ endstruc
 ; =============================================================================
 
 %define HASH3_K32               0x35A7BD00 ; (506832829 << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32)
-%define OPT_ZSTD_HT3_BITS       14
-%define OPT_ZSTD_HT3_SHIFT      18
 %define OPT_ZSTD_SHORT_MAX_LEN  8
 %define OPT_ZSTD_MAX_LEN        34
 %define OPT_ZSTD_MAX_LL         128
@@ -197,7 +195,7 @@ endstruc
     %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 2336)"
 %endif
 
-; Streaming context struct for 2-state AVX2 Zstd optimal parser (232 bytes).
+; Streaming context struct for 2-state AVX2 Zstd optimal parser (240 bytes).
 struc OptParserZstdCtx
     .src:            resq 1    ; +0
     .match_cur:      resq 1    ; +8
@@ -215,10 +213,12 @@ struc OptParserZstdCtx
     .short_max_dist: resd 1    ; +76  (s3 only: max allowed short-match dist)
     .dp:             resd 32   ; +80  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
     .best_flags:     resq 1    ; +208 (out: best_flags[pos_end - pos_start])
-    .ht3:            resq 1    ; +216 (s3 only: 16384-entry uint32_t table storing pos + 1)
+    .ht3:            resq 1    ; +216 (s3 only: (1 << (32 - ht3_shift))-entry uint32_t table storing pos + 1)
     .short_dist:     resq 1    ; +224 (s3 only: out short_dist[pos_end - pos_start])
+    .ht3_shift:      resd 1    ; +232 (s3 only: 32 - ht3_bits in [8..31])
+    ._pad:           resd 1    ; +236
 endstruc
 
-%if OptParserZstdCtx_size != 232
-    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 232)"
+%if OptParserZstdCtx_size != 240
+    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 240)"
 %endif

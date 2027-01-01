@@ -39,7 +39,7 @@ When `-l` is provided, the exact number of comma-separated layers (`1..3`) deter
 
 ## **3. Byte-Size Suffixes (`b`, `k`, `m`, `g`, `^`)**
 
-Options that accept byte sizes (`-d`, `-h`, `-b`, and inline `d`/`h` inside `-l`) support case-insensitive suffixes:
+Options that accept byte sizes (`-d`, `-h`, `-ht3`, `-b`, and inline `d`/`h` inside `-l`) support case-insensitive suffixes:
 
 | Suffix | Meaning | Example (`4 MiB`) |
 | :--- | :--- | :--- |
@@ -50,12 +50,12 @@ Options that accept byte sizes (`-d`, `-h`, `-b`, and inline `d`/`h` inside `-l`
 | `^` | Power of 2 (`1ULL << N`, `0 <= N < 64`) | `22^` |
 
 * **Default suffix when omitted**:
-  * `-d`, `-h`, and inline `d`/`h` inside `-l` default to **`^`** (power of 2): `-d22` ≡ `-d22^` ≡ `-d4m` ≡ `-d4096k` ≡ `-d4194304b`.
+  * `-d`, `-h`, `-ht3`, and inline `d`/`h` inside `-l` default to **`^`** (power of 2): `-d22` ≡ `-d22^` ≡ `-d4m` ≡ `-d4096k` ≡ `-d4194304b`.
   * `-b` defaults to **`k`** (KiB): `-b16` ≡ `-b16k` (`16,384` bytes).
 * **Validation**:
   * All byte sizes must resolve to at least `1` byte (so `-d0b`, `-d0k`, `-h0m`, `-b0b` are rejected, whereas `-d0` resolves to `2^0 = 1` byte).
-  * `-b` must fit in `uint32_t` (`<= 4,294,967,295` bytes).
-  * Standalone `-d`, `-h`, `-b` reject any trailing characters after the suffix (e.g. `-d4mfoo` is an error).
+  * `-b` must fit in `uint32_t` (`<= 4,294,967,295` bytes); `-ht3` is capped at 64 MiB (67,108,864 bytes).
+  * Standalone `-d`, `-h`, `-ht3`, `-b` reject any trailing characters after the suffix (e.g. `-d4mfoo` is an error).
 
 ---
 
@@ -180,7 +180,7 @@ The outermost layer starts from the main-MF defaults (`m=256`, `d=1g`, `h=dictsi
 
 ---
 
-## **8. ASM Pipeline Mode (`-pass<N>`, `-deflate`, `-deflate64`, `-zstd`, `-x`, `-k`)**
+## **8. ASM Pipeline Mode (`-pass<N>`, `-deflate`, `-deflate64`, `-zstd`, `-x`, `-k`, `-ht3`)**
 
 lz includes independent AVX2 pipelines implemented in [deflate_pipeline.c](../lib/deflate/deflate_pipeline.c) and [zstd_pipeline.c](../lib/zstd/zstd_pipeline.c) (sharing pipeline and Pass 1..2 match-finder logic in [pipeline_common.c](../lib/common/pipeline_common.c) and [mf_runner.c](../lib/common/mf_runner.c)), invoked via the public API ([bulatlz.hpp](../include/bulatlz.hpp)) from the thin CLI runner [fast.hpp](../research/fast.hpp) for measuring match-finder / optimal-parser throughput and running real RFC 1951 DEFLATE and RFC 8878 Zstandard compression.
 
@@ -198,6 +198,7 @@ lz includes independent AVX2 pipelines implemented in [deflate_pipeline.c](../li
 | `-deflate64` | Pure preset equivalent to `-d64k -h256k -l4` (in ASM mode, `-l4` automatically selects the fast 4-byte-hash D=2 Pass 1 kernel). | *(off)* |
 | `-x<N>` | Pass 2 fast compare width M (32 or 64). | 32 |
 | `-k<N>` | Pass 3 inline matches per position K (3, 4, or 5; excess > K handled on cold path). | 3 |
+| `-ht3<S>` | Zstd 3-byte short-match table budget in bytes for Pass 3/4 with `-l3` (1 B..64 MiB, rounded up to power-of-2 entries, min 8 B; bare N means 2^N bytes; rejected on DEFLATE). | 64k (ht3_bits = 14) |
 
 * `-pass<N>` accepts 0..4 (fused `-pass4` or space-separated `-pass 4`); repeated flags override earlier ones (last wins).
 * Only the total kernel-loop wall time is measured (table/output buffer allocation and zero-initialization are timed separately before the loop, and writing `-o<file>` happens after the loop). Pass deltas can be estimated by subtracting `-pass1` from `-pass2`, and so on.
@@ -216,9 +217,9 @@ lz includes independent AVX2 pipelines implemented in [deflate_pipeline.c](../li
 
 ### Buffer Reuse and Report Format
 
-* Reuses compact 64-byte-aligned L2-resident batch buffers across the whole input: `prefetch_indexes` (`BULATLZ_BATCH_POSITIONS = 8,192`), `candidates` (`BULATLZ_BATCH_CAND_CAP = 3,840`), `matches`, a 4 KiB `lut`, plus per-block `bulatlz_match_buf` and `best_dp_bytes` (and for `-zstd -l3`, a 64 KiB `ht3` table and per-block `short_dist` buffer).
+* Reuses compact 64-byte-aligned L2-resident batch buffers across the whole input: `prefetch_indexes` (`BULATLZ_BATCH_POSITIONS = 8,192`), `candidates` (`BULATLZ_BATCH_CAND_CAP = 3,840`), `matches`, a 4 KiB `lut`, plus per-block `bulatlz_match_buf` and `best_dp_bytes` (and for `-zstd -l3`, an `ht3` table — 8 B–64 MiB via `-ht3`, default 64 KiB — and per-block `short_dist` buffer).
 * `-pass1` / `-pass2` report match-finding positions (excluding position 0 and the final Pass 1 tail: 3 bytes for `-l4`, or 4 bytes for `-l3` and `-l5`); `-pass3` / `-pass4` cover all `filesize` positions.
-* Prints `Config (ASM):` (or `Config (ASM, Zstd):` with `-zstd`), `Init (alloc+zero):`, and `--- Execution ---` with `Time:` (seconds, MB/s, ns/pos), `Positions processed:` (with batch count and average positions/batch), `Candidates total:`, `Matches emitted:` (for `-pass2`..`-pass4`), `Estimated size:` (for `-pass3` / `-pass4`), and `Tokens:` + `Compressed size:` (for `-pass4`).
+* Prints `Config (ASM):` (or `Config (ASM, Zstd):` with `-zstd`, appending `ht3_bits` and `ht3` size when active at `-pass3`/`-pass4` with `-l3`), `Init (alloc+zero):`, and `--- Execution ---` with `Time:` (seconds, MB/s, ns/pos), `Positions processed:` (with batch count and average positions/batch), `Candidates total:`, `Matches emitted:` (for `-pass2`..`-pass4`), `Estimated size:` (for `-pass3` / `-pass4`), and `Tokens:` + `Compressed size:` (for `-pass4`).
 
 ---
 

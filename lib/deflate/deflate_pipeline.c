@@ -19,6 +19,7 @@ static const bulatlz_codec_spec k_deflate_spec = {
     8u,                              /* default_chain_len */
     32u,                             /* default_fast_match_len */
     3u,                              /* default_parser_k */
+    0u,                              /* default_ht3_bits (unused by DEFLATE) */
     128u << 10,                      /* default_hash_budget (128 KiB) */
     false,                           /* hash_budget_scales_with_dict */
     (uint32_t)BDF_MAX_MATCH_OFFSET,  /* max_dict_size (32768) */
@@ -36,21 +37,21 @@ static const bulatlz_codec_spec k_deflate_spec = {
 
 static const bulatlz_level_preset k_deflate_level_presets[BULATLZ_NUM_LEVELS] = {
     /* 8:  32 KiB dict, 128 KiB table, W=8  (hash_bits=11) */
-    {32u << 10, (uint64_t)128u << 10,  8u},
+    {32u << 10, (uint64_t)128u << 10,  8u, 0u},
     /* 9:  32 KiB dict, 128 KiB table, W=8  (hash_bits=11) */
-    {32u << 10, (uint64_t)128u << 10,  8u},
+    {32u << 10, (uint64_t)128u << 10,  8u, 0u},
     /* 10: 32 KiB dict, 256 KiB table, W=8  (hash_bits=12) */
-    {32u << 10, (uint64_t)256u << 10,  8u},
+    {32u << 10, (uint64_t)256u << 10,  8u, 0u},
     /* 11: 32 KiB dict, 256 KiB table, W=16 (hash_bits=11) */
-    {32u << 10, (uint64_t)256u << 10, 16u},
+    {32u << 10, (uint64_t)256u << 10, 16u, 0u},
     /* 12: 32 KiB dict, 256 KiB table, W=16 (hash_bits=11) */
-    {32u << 10, (uint64_t)256u << 10, 16u},
+    {32u << 10, (uint64_t)256u << 10, 16u, 0u},
     /* 13: 32 KiB dict, 512 KiB table, W=16 (hash_bits=12) */
-    {32u << 10, (uint64_t)512u << 10, 16u},
+    {32u << 10, (uint64_t)512u << 10, 16u, 0u},
     /* 14: 32 KiB dict, 512 KiB table, W=32 (hash_bits=11) */
-    {32u << 10, (uint64_t)512u << 10, 32u},
+    {32u << 10, (uint64_t)512u << 10, 32u, 0u},
     /* 15: 32 KiB dict, 512 KiB table, W=32 (hash_bits=11) */
-    {32u << 10, (uint64_t)512u << 10, 32u}
+    {32u << 10, (uint64_t)512u << 10, 32u, 0u}
 };
 
 static inline uint32_t deflate_sym_cost(uint8_t l) {

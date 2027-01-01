@@ -23,7 +23,7 @@ int main(void) {
     }
 
     bulatlz_params p;
-    if (bulatlz_params_init_level(&p, BULATLZ_CODEC_ZSTD, 10, 1024u) != BULATLZ_OK) {
+    if (bulatlz_params_init_level(&p, BULATLZ_CODEC_ZSTD, 10, 1024u) != BULATLZ_OK || p.ht3_bits != 10u) {
         fprintf(stderr, "consumer_c: bulatlz_params_init_level failed\n");
         return 7;
     }
@@ -48,7 +48,10 @@ int main(void) {
     const bulatlz_status st = bulatlz_compress(ctx, &p, src, 1024u, ov, dst, cap, &out_sz, NULL);
     int rc = 0;
     if (bulatlz_detect_isa() == BULATLZ_ISA_X86_64_V3) {
-        if (st != BULATLZ_OK || out_sz == 0u) {
+        bulatlz_cctx_info info;
+        if (st != BULATLZ_OK || out_sz == 0u ||
+            bulatlz_cctx_get_info(ctx, &info) != BULATLZ_OK ||
+            info.ht3_bits != 10u || info.ht3_table_bytes != 4096u) {
             rc = 2;
         }
     } else {

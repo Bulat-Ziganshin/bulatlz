@@ -127,6 +127,7 @@ typedef struct bulatlz_params {
     uint32_t fast_match_len;   /* Pass 2 fast compare width M (32 or 64); 0 = default (32) */
     uint32_t parser_k;         /* Pass 3 inline matches per position K (3, 4, or 5); 0 = default (3) */
     uint32_t content_checksum; /* Zstd only: 1 = emit 32-bit XXH64 frame checksum; 0 = disabled (default) */
+    uint32_t ht3_bits;         /* Zstd only (Pass 3, N=3): log2 3B short-match entries (1..24 -> 8 B..64 MiB); 0 = default (14 = 64 KiB) */
 } bulatlz_params;
 
 /* Resolved geometry and internal layout of a prepared compression context. */
@@ -136,6 +137,8 @@ typedef struct bulatlz_cctx_info {
     uint32_t hash_bits;        /* Resolved hash table exponent */
     uint32_t pass1_prefetch;   /* Effective Pass 1 prefetch distance (2 for N=4; 64 for W=8/16 or 32 for W=32 when N=3 or N=5) */
     uint32_t batch_cand_cap;   /* Internal per-batch candidate capacity */
+    uint32_t ht3_bits;         /* Resolved Zstd Pass 3 short-match table exponent (1..24 when active, 0 otherwise) */
+    uint64_t ht3_table_bytes;  /* Resolved Zstd Pass 3 short-match table size in bytes (4ULL << ht3_bits when active, 0 otherwise) */
 } bulatlz_cctx_info;
 
 /* Optional per-call telemetry filled by bulatlz_compress() / bulatlz_compress_chunk() when out_stats != NULL. */
@@ -177,9 +180,9 @@ BULATLZ_API int bulatlz_default_level(void);
 /*
  * Recommended: fills *params with the calibrated compression level preset for `codec`.
  *   - `level`: bulatlz_min_level()..bulatlz_max_level() (8..15), or 0 for bulatlz_default_level().
- *   - `src_size`: known 64-bit input size in bytes to downsize dict_size and hash_bits for small
- *     inputs (0 yields minimal tables for an empty buffer), or BULATLZ_CONTENTSIZE_UNKNOWN for
- *     the full preset.
+ *   - `src_size`: known 64-bit input size in bytes to downsize dict_size, hash_bits, and
+ *     (for Zstd) ht3_bits for small inputs (0 yields minimal tables for an empty buffer),
+ *     or BULATLZ_CONTENTSIZE_UNKNOWN for the full preset.
  * Zeroes *params on invalid codec or level.
  */
 BULATLZ_API bulatlz_status bulatlz_params_init_level(bulatlz_params* params,

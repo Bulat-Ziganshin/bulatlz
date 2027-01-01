@@ -13,7 +13,7 @@
 //   - test_cli_multi_layer_l_spec           : custom -l multi-layer grammar & resolution
 //   - test_three_layer_hc_pipeline_and_reports: 3-layer HC pipeline execution and report columns
 //   - test_cli_deflate_presets              : -deflate preset flags and overrides
-//   - test_cli_zstd_options                 : -zstd preset flags, validation, and overrides
+//   - test_cli_zstd_options                 : -zstd preset flags, -ht3<S> sizing & non-conflict with -h, validation, and overrides
 
 #include <algorithm>
 #include <cassert>
@@ -956,6 +956,83 @@ void test_cli_zstd_options() {
         lz::cli::Options opts;
         assert(lz::cli::parse(4, argv, opts) == lz::cli::ParseStatus::ok);
         assert(!lz::cli::resolve(opts, 100000));
+    }
+
+    // 5. -ht3<S> (fused & space-separated, default '^' suffix, last wins, no conflict with -h)
+    auto parse_args_vec = [](const std::vector<std::string>& args, lz::cli::Options& opts) -> lz::cli::ParseStatus {
+        std::vector<std::string> owned = args;
+        std::vector<char*>       argv;
+        argv.reserve(owned.size());
+        for (std::string& s : owned) {
+            argv.push_back(&s[0]);
+        }
+        return lz::cli::parse(static_cast<int>(argv.size()), argv.data(), opts);
+    };
+    {
+        // Without -ht3, opt_parser_ht3_bytes stays 0 even on tiny files (no downsizing in lz)
+        lz::cli::Options opts;
+        assert(parse_args_vec({"lz", "-zstd", "-pass4", "-l3", "in.bin"}, opts) == lz::cli::ParseStatus::ok);
+        assert(opts.opt_parser_ht3_bytes == 0u);
+        assert(lz::cli::resolve(opts, 100u));
+        assert(opts.opt_parser_ht3_bytes == 0u);
+
+        struct Ht3Case { std::vector<std::string> args; uint64_t exp_bytes; };
+        const std::vector<Ht3Case> ok_cases = {
+            {{"lz", "-ht316", "in.bin"}, 65536u},
+            {{"lz", "-ht3", "16", "in.bin"}, 65536u},
+            {{"lz", "-ht3", "16^", "in.bin"}, 65536u},
+            {{"lz", "-ht3", "64k", "in.bin"}, 65536u},
+            {{"lz", "-ht364K", "in.bin"}, 65536u},
+            {{"lz", "-ht3", "65536b", "in.bin"}, 65536u},
+            {{"lz", "-ht3", "1m", "in.bin"}, 1ULL << 20},
+            {{"lz", "-ht3", "26", "in.bin"}, 64ULL << 20},
+            {{"lz", "-ht3", "64m", "in.bin"}, 64ULL << 20},
+            {{"lz", "-ht3", "0", "in.bin"}, 1u},
+            {{"lz", "-ht3", "1b", "in.bin"}, 1u},
+            {{"lz", "-ht3", "8b", "in.bin"}, 8u},
+            {{"lz", "-ht3", "12b", "in.bin"}, 12u},
+            {{"lz", "-ht3", "100k", "in.bin"}, 100ULL << 10},
+            {{"lz", "-ht3", "16k", "-ht3", "256k", "in.bin"}, 256ULL << 10},
+        };
+        for (const Ht3Case& c : ok_cases) {
+            lz::cli::Options o;
+            assert(parse_args_vec(c.args, o) == lz::cli::ParseStatus::ok);
+            assert(o.opt_parser_ht3_bytes == c.exp_bytes);
+        }
+
+        // Non-conflict with -h<S> (-h3, -h32k, -h30, -h 20) in either order
+        {
+            lz::cli::Options o1, o2, o3, o4;
+            assert(parse_args_vec({"lz", "-h3", "in.bin"}, o1) == lz::cli::ParseStatus::ok);
+            assert(o1.opt_parser_ht3_bytes == 0u && o1.free_layer.hashtable_bytes == (1ULL << 3));
+            assert(parse_args_vec({"lz", "-h32k", "in.bin"}, o2) == lz::cli::ParseStatus::ok);
+            assert(o2.opt_parser_ht3_bytes == 0u && o2.free_layer.hashtable_bytes == (32ULL << 10));
+            assert(parse_args_vec({"lz", "-h30", "-ht3", "16k", "in.bin"}, o3) == lz::cli::ParseStatus::ok);
+            assert(o3.free_layer.hashtable_bytes == (1ULL << 30) && o3.opt_parser_ht3_bytes == (16ULL << 10));
+            assert(parse_args_vec({"lz", "-ht316k", "-h", "20", "in.bin"}, o4) == lz::cli::ParseStatus::ok);
+            assert(o4.free_layer.hashtable_bytes == (1ULL << 20) && o4.opt_parser_ht3_bytes == (16ULL << 10));
+        }
+
+        // Invalid -ht3 forms
+        const std::vector<std::vector<std::string>> bad_cases = {
+            {"lz", "-ht3"},
+            {"lz", "-ht3", "0b", "in.bin"},
+            {"lz", "-ht3", "0k", "in.bin"},
+            {"lz", "-ht3", "27", "in.bin"},
+            {"lz", "-ht3", "65m", "in.bin"},
+            {"lz", "-ht3", "67108865b", "in.bin"},
+            {"lz", "-ht3", "-1", "in.bin"},
+            {"lz", "-ht3", "abc", "in.bin"},
+            {"lz", "-ht3", "64kx", "in.bin"},
+            {"lz", "-ht", "64k", "in.bin"},
+            {"lz", "-ht2", "64k", "in.bin"},
+            {"lz", "-ht4", "64k", "in.bin"},
+            {"lz", "-ht3foo", "in.bin"},
+        };
+        for (const auto& args : bad_cases) {
+            lz::cli::Options o;
+            assert(parse_args_vec(args, o) == lz::cli::ParseStatus::error);
+        }
     }
 }
 

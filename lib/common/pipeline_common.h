@@ -27,6 +27,7 @@ typedef struct bulatlz_level_preset {
     uint32_t dict_size;
     uint64_t hash_bytes;
     uint32_t chain_len;
+    uint32_t ht3_bits;
 } bulatlz_level_preset;
 
 /*
@@ -41,6 +42,7 @@ typedef struct bulatlz_codec_spec {
     uint32_t    default_chain_len;
     uint32_t    default_fast_match_len;
     uint32_t    default_parser_k;
+    uint32_t    default_ht3_bits;
     uint64_t    default_hash_budget;
     bool        hash_budget_scales_with_dict;
     uint32_t    max_dict_size;
@@ -72,6 +74,9 @@ typedef struct bulatlz_resolved_params {
     uint64_t hash_table_rows;
     uint64_t hash_table_bytes;
     uint32_t hash_shift;
+    uint32_t ht3_bits;
+    uint32_t ht3_shift;
+    uint64_t ht3_bytes;
     bool     content_checksum;
 } bulatlz_resolved_params;
 
@@ -138,6 +143,14 @@ static inline uint32_t bulatlz_calc_hash_bits(uint64_t target_bytes, uint32_t ch
     const uint32_t max_hb       = bulatlz_pass1_max_hash_bits(chain_len);
     const uint32_t hb           = bulatlz_ctz64(rows);
     return (hb > max_hb) ? max_hb : hb;
+}
+
+static inline uint32_t bulatlz_calc_ht3_bits(uint64_t target_bytes) {
+    const uint64_t div_entries = target_bytes / (uint64_t)sizeof(uint32_t);
+    const uint64_t raw_entries = (div_entries > 2u) ? div_entries : 2u;
+    const uint64_t entries     = bulatlz_next_pow2(raw_entries);
+    const uint32_t bits        = bulatlz_ctz64(entries);
+    return (bits > BULATLZ_OPT_ZSTD_HT3_MAX_BITS) ? BULATLZ_OPT_ZSTD_HT3_MAX_BITS : bits;
 }
 
 static inline void bulatlz_ws_mark_table_dirty(bulatlz_mf_workspace* ws) {

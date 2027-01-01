@@ -125,6 +125,7 @@ INIT_YMM avx2
 ;   [rsp + 48] = ht3 (uint32_t*, USE_S3=1)
 ;   [rsp + 56] = short_dist - (pos_start + 1)*4 (uint32_t*, USE_S3=1)
 ;   [rsp + 64] = short_max_dist (uint32_t, USE_S3=1)
+;   [rsp + 68] = ht3_shift (uint32_t, 32 - ht3_bits in [8..31], USE_S3=1)
 ; =============================================================================
 
 ; Inline 1-slot 3-byte hash-table lookup (up to 8-byte LCP) updating d16_0 (m12).
@@ -135,8 +136,9 @@ INIT_YMM avx2
 ; Clobbers r2, r3, r4, m14; updates m12 via vpminuw.
 %macro OPT_ZSTD_SHORT_SLOT 0
     mov     r2,  qword [r14 + r0]                   ; cur8 = src[cur_pos .. cur_pos + 7]
+    mov     r4d, dword [rsp + 68]                   ; ht3_shift = 32 - ht3_bits in [8..31]
     imul    r3d, r2d, HASH3_K32                     ; ZSTD_hash3 (byte 3 drops out mod 2^32)
-    shr     r3d, OPT_ZSTD_HT3_SHIFT                 ; bucket in [0 .. 16383]
+    shrx    r3d, r3d, r4d                           ; bucket in [0 .. (1 << ht3_bits) - 1]
     mov     r4,  [rsp + 48]                         ; ht3
     lea     r4,  [r4 + r3*4]                        ; &ht3[h] (2-component LEA)
     mov     r3d, dword [r4]                         ; old mp1 = match_pos + 1 (0 if empty)
@@ -415,6 +417,8 @@ cglobal %1, 1, 15, 16, -48, ctx
     mov     [rsp + 56], r3
     mov     r3d, dword [r0 + OptParserZstdCtx.short_max_dist]
     mov     dword [rsp + 64], r3d
+    mov     r3d, dword [r0 + OptParserZstdCtx.ht3_shift]
+    mov     dword [rsp + 68], r3d
 %else
     mov     r3,  [r0 + OptParserZstdCtx.src]
     dec     r3                                      ; src - 1 so [src_m1 + r0] == src[pos]

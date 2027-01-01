@@ -67,6 +67,13 @@ inline void print_cparams_block(const char*            label,
     utf8_printf("  hash_table     : %s bytes (%s, rows=%s, hash_bits=%u, hlog=%u)\n",
                 format_u64(table_bytes).c_str(), format_bytes_human(table_bytes).c_str(),
                 format_u64(rows).c_str(), p.hash_bits, hlog);
+    if (p.codec == BULATLZ_CODEC_ZSTD && p.min_match_len == 3u && p.ht3_bits > 0u) {
+        const uint64_t ht3_entries = uint64_t{1} << p.ht3_bits;
+        const uint64_t ht3_bytes   = ht3_table_bytes(p.ht3_bits);
+        utf8_printf("  ht3_table      : %s bytes (%s, entries=%s, ht3_bits=%u)\n",
+                    format_u64(ht3_bytes).c_str(), format_bytes_human(ht3_bytes).c_str(),
+                    format_u64(ht3_entries).c_str(), p.ht3_bits);
+    }
     utf8_printf("  chain_len      : %u (slog=%u)\n", p.chain_len, slog);
     utf8_printf("  min_match_len  : %u\n", p.min_match_len);
     utf8_printf("  max_match_len  : %u\n", p.max_match_len);
@@ -139,6 +146,11 @@ inline void print_compression_summary(const Options&              opts,
         const uint64_t table_bytes = hash_table_bytes(params.hash_bits, params.chain_len);
         const uint32_t slog        = chain_log2(params.chain_len);
         const uint32_t hlog        = params.hash_bits + slog;
+        const std::string ht3_tag  = (params.codec == BULATLZ_CODEC_ZSTD
+                                      && params.min_match_len == 3u
+                                      && params.ht3_bits > 0u)
+                                         ? (" ht3=" + format_bytes_human(ht3_table_bytes(params.ht3_bits)))
+                                         : std::string();
         const char* const csum_tag = (params.codec == BULATLZ_CODEC_ZSTD)
                                          ? ((params.content_checksum != 0u) ? " xxh64" : " no-check")
                                          : "";
@@ -165,12 +177,13 @@ inline void print_compression_summary(const Options&              opts,
         }
 
         utf8_fprintf(stderr,
-                     "  [%s -%d | dict=%s hash=%s (hb=%u,hlog=%u) W=%u N=%u blk=%s M=%u K=%u%s%s | "
+                     "  [%s -%d | dict=%s hash=%s (hb=%u,hlog=%u)%s W=%u N=%u blk=%s M=%u K=%u%s%s | "
                      "%s | %.3f s, %.2f MB/s | %s%s blocks, %s tokens]\n",
                      codec_name(params.codec), opts.level,
                      format_bytes_human(params.dict_size).c_str(),
                      format_bytes_human(table_bytes).c_str(),
                      params.hash_bits, hlog,
+                     ht3_tag.c_str(),
                      params.chain_len, params.min_match_len,
                      format_bytes_human(params.block_size).c_str(),
                      params.fast_match_len, params.parser_k,
