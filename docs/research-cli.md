@@ -182,7 +182,7 @@ The outermost layer starts from the main-MF defaults (`m=256`, `d=1g`, `h=dictsi
 
 ## **8. ASM Pipeline Mode (`-pass<N>`, `-deflate`, `-deflate64`, `-zstd`, `-x`, `-k`)**
 
-`lz` includes independent AVX2 pipelines implemented in [`lib/deflate/deflate_pipeline.c`](../lib/deflate/deflate_pipeline.c) and [`lib/zstd/zstd_pipeline.c`](../lib/zstd/zstd_pipeline.c) (sharing Match-Finder / Pass 1..2 logic in [`lib/common/pipeline_common.c`](../lib/common/pipeline_common.c)), invoked via the public API ([`include/bulatlz.hpp`](../include/bulatlz.hpp)) from the thin CLI runner [`research/fast.hpp`](../research/fast.hpp) for measuring match-finder / optimal-parser throughput and running real RFC 1951 DEFLATE and RFC 8878 Zstandard compression.
+lz includes independent AVX2 pipelines implemented in [deflate_pipeline.c](../lib/deflate/deflate_pipeline.c) and [zstd_pipeline.c](../lib/zstd/zstd_pipeline.c) (sharing pipeline and Pass 1..2 match-finder logic in [pipeline_common.c](../lib/common/pipeline_common.c) and [mf_runner.c](../lib/common/mf_runner.c)), invoked via the public API ([bulatlz.hpp](../include/bulatlz.hpp)) from the thin CLI runner [fast.hpp](../research/fast.hpp) for measuring match-finder / optimal-parser throughput and running real RFC 1951 DEFLATE and RFC 8878 Zstandard compression.
 
 ### Mode & Width Flags
 
@@ -191,33 +191,33 @@ The outermost layer starts from the main-MF defaults (`m=256`, `d=1g`, `h=dictsi
 | `-pass0` | Disable ASM mode (use the reference pipeline). | *(default)* |
 | `-pass1` | Run ASM Pass 1 (2D hash-table candidate generator) only. | *(off)* |
 | `-pass2` | Run ASM Pass 1 + Pass 2 (match length extension & Pareto filter). | *(off)* |
-| `-pass3` | Run ASM Pass 1 + Pass 2 + forward AVX2 Optimal Parser: DEFLATE (`bulatlz_asm_opt_parser_deflate_k{3,4,5}_avx2`, lengths `3..32`, fixed RFC 1951 static prices) or, with `-zstd`, 2-state Zstd (`bulatlz_asm_opt_parser_zstd_k{3,4,5}_avx2`, lengths `3..34`, RFC 8878 default prices, writes `best_dp_bytes[]` transition flags). | *(off)* |
+| `-pass3` | Run ASM Pass 1 + Pass 2 + forward AVX2 Optimal Parser: DEFLATE (`bulatlz_asm_opt_parser_deflate_k{3,4,5}_avx2`, lengths N..32, fixed RFC 1951 static prices) or, with `-zstd`, 2-state Zstd (`bulatlz_asm_opt_parser_zstd_s3_k{3,4,5}_avx2` for `-l3`, or `bulatlz_asm_opt_parser_zstd_k{3,4,5}_avx2` for `-l4`/`-l5`, lengths N..34, RFC 8878 default prices, writes `best_dp_bytes[]` transition flags). | *(off)* |
 | `-pass4` | Run full ASM Pass 1..4: adds backward traceback, real bitstream encoding, and inter-block adaptive price recalculation. Defaults to DEFLATE (`-d32k -h128k -l4 -m258`), or Zstandard with `-zstd` (`-l4 -b128k -m256`, default `-d1g` clamped to filesize). May be combined with `-o<file>`. | *(off)* |
-| `-zstd` | Select the Zstd RFC 8878 model: reference estimator / `.zst` encoder in `-pass0`, or 2-state AVX2 Zstd pipeline in `-pass1..-pass4` (`dictsize <= 2 GiB`, `block_size <= 128 KiB`). | *(off)* |
-| `-deflate` | Pure preset equivalent to `-d32k -h128k -l4` (in ASM mode, `-l4` automatically selects the fast 4-byte-hash `D=2` Pass 1 kernel). | *(off)* |
-| `-deflate64` | Pure preset equivalent to `-d64k -h256k -l4` (in ASM mode, `-l4` automatically selects the fast 4-byte-hash `D=2` Pass 1 kernel). | *(off)* |
-| `-x<N>` | Pass 2 fast compare width `M` (`32` or `64`). | `32` |
-| `-k<N>` | Pass 3 inline matches per position `K` (`3`, `4`, or `5`; excess `> K` handled on cold path). | `3` |
+| `-zstd` | Select the Zstd RFC 8878 model: reference estimator / .zst encoder in `-pass0`, or 2-state AVX2 Zstd pipeline in `-pass1..-pass4` (`dictsize <= 2 GiB`, `block_size <= 128 KiB`). | *(off)* |
+| `-deflate` | Pure preset equivalent to `-d32k -h128k -l4` (in ASM mode, `-l4` automatically selects the fast 4-byte-hash D=2 Pass 1 kernel). | *(off)* |
+| `-deflate64` | Pure preset equivalent to `-d64k -h256k -l4` (in ASM mode, `-l4` automatically selects the fast 4-byte-hash D=2 Pass 1 kernel). | *(off)* |
+| `-x<N>` | Pass 2 fast compare width M (32 or 64). | 32 |
+| `-k<N>` | Pass 3 inline matches per position K (3, 4, or 5; excess > K handled on cold path). | 3 |
 
-* `-pass<N>` accepts `0..4` (fused `-pass4` or space-separated `-pass 4`); repeated flags override earlier ones (last wins).
+* `-pass<N>` accepts 0..4 (fused `-pass4` or space-separated `-pass 4`); repeated flags override earlier ones (last wins).
 * Only the total kernel-loop wall time is measured (table/output buffer allocation and zero-initialization are timed separately before the loop, and writing `-o<file>` happens after the loop). Pass deltas can be estimated by subtracting `-pass1` from `-pass2`, and so on.
 
 ### Options Used vs. Ignored in ASM Mode
 
 * **Used:**
-  * `-l<N>` (and inline parameters on the last layer): sets `min_match_len` (`N`, default `5` in `-pass1..-pass3`, `4` in `-pass4`) and per-layer `w`/`h`/`d`/`m` overrides. **ASM Pass 1 supports only `N = 4` (`-l4`, 4-byte hash, `D = 2` register prefetch, input up to 2 GiB) or `N = 5` (`-l5`, 5-byte hash, `hbuf` prefetch with `D = 64` for `W = 8/16` and `D = 32` for `W = 32`)**; any other `N` is rejected with an error.
-  * `-w<N>`: hash-table row width `W`; **must be `8`, `16`, or `32`** (default: `8`).
-  * `-d<S>`: dictionary window size in Pass 1 (rejects candidates with `cur - pos >= dictsize` as well as empty `pos == 0` table slots, matching the reference match finder) and default hash-table budget when `-h` is omitted. In DEFLATE `-pass4`, defaults to `32k` and must be `<= 32768`; in `-zstd -pass4`, up to `2 GiB`.
-  * `-h<S>`: hash-table budget (defaults to clamped `dictsize`, or `128k` in DEFLATE `-pass4`; rounded to a power of 2 in rows of `W * 8` bytes; capped at **32 GiB** because row qword offsets are 32-bit with `*8` SIB scaling).
-  * `-m<N>`: `max_match_len` (default: `256`, or `258` in DEFLATE `-pass4`; `-pass2` / `-pass3` / `-pass4` require `max_match_len >= M`; `-pass3` / `-pass4` truncate match lengths `> 32` for DEFLATE and `> 34` for Zstd).
-  * `-b<S>`: DP / codec block size in `-pass3` / `-pass4` (default: `128k`, max `128k` for `-zstd`; ignored by `-pass1` / `-pass2`).
-  * `-o<file>`: writes the compressed bitstream produced by `-pass0` or `-pass4` (raw RFC 1951 DEFLATE by default, or `.zst` with `-zstd`; rejected with `-pass1..-pass3`).
+  * `-l<N>` (and inline parameters on the last layer): sets `min_match_len` (N, default 5 in `-pass1..-pass3`, 4 in `-pass4`) and per-layer w/h/d/m overrides. **ASM mode supports N = 4 (`-l4`, 4-byte hash, D = 2 register prefetch, input up to 2 GiB), N = 5 (`-l5`, 5-byte hash, `hbuf` prefetch with D = 64 for W = 8/16 and D = 32 for W = 32), and — with `-zstd` — N = 3 (`-l3`, same 5-byte Pass 1/2 as `-l5` paired with inline 3–8-byte short-match lookup in Zstd Pass 3)**; any other N is rejected with an error.
+  * `-w<N>`: hash-table row width W; **must be 8, 16, or 32** (default: 8).
+  * `-d<S>`: dictionary window size in Pass 1 (rejects candidates with `cur - pos >= dictsize` as well as empty `pos == 0` table slots, matching the reference match finder) and default hash-table budget when `-h` is omitted. In DEFLATE `-pass4`, defaults to 32k and must be <= 32,768; in `-zstd -pass4`, up to 2 GiB.
+  * `-h<S>`: hash-table budget (defaults to clamped `dictsize`, or 128k in DEFLATE `-pass4`; rounded to a power of 2 in rows of `W * 8` bytes; capped at **32 GiB** because row qword offsets are 32-bit with `*8` SIB scaling).
+  * `-m<N>`: `max_match_len` (default: 256, or 258 in DEFLATE `-pass4`; `-pass2` / `-pass3` / `-pass4` require `max_match_len >= M`; `-pass3` / `-pass4` truncate match lengths > 32 for DEFLATE and > 34 for Zstd).
+  * `-b<S>`: DP / codec block size in `-pass3` / `-pass4` (default: 128k, max 128k for `-zstd`; ignored by `-pass1` / `-pass2`).
+  * `-o<file>`: writes the compressed bitstream produced by `-pass0` or `-pass4` (raw RFC 1951 DEFLATE by default, or .zst with `-zstd`; rejected with `-pass1..-pass3`).
 * **Ignored:** `-t`, `-s`/`-s-`, `-i`/`-i-`, `-bt`/`-bt-`, `-f`, and any auxiliary (non-last) `-l` layers.
 
 ### Buffer Reuse and Report Format
 
-* Reuses compact 64-byte-aligned L2-resident batch buffers across the whole input: `prefetch_indexes` (`BULATLZ_BATCH_POSITIONS = 8,192`), `candidates` (`BULATLZ_BATCH_CAND_CAP = 3,840`), `matches`, a 4 KiB `lut`, plus per-block `bulatlz_match_buf` and `best_dp_bytes`.
-* `-pass1` / `-pass2` report match-finding positions (excluding position `0` and the final `N - 1` bytes where no `N`-byte match fits); `-pass3` / `-pass4` cover all `filesize` positions.
+* Reuses compact 64-byte-aligned L2-resident batch buffers across the whole input: `prefetch_indexes` (`BULATLZ_BATCH_POSITIONS = 8,192`), `candidates` (`BULATLZ_BATCH_CAND_CAP = 3,840`), `matches`, a 4 KiB `lut`, plus per-block `bulatlz_match_buf` and `best_dp_bytes` (and for `-zstd -l3`, a 64 KiB `ht3` table and per-block `short_dist` buffer).
+* `-pass1` / `-pass2` report match-finding positions (excluding position 0 and the final Pass 1 tail: 3 bytes for `-l4`, or 4 bytes for `-l3` and `-l5`); `-pass3` / `-pass4` cover all `filesize` positions.
 * Prints `Config (ASM):` (or `Config (ASM, Zstd):` with `-zstd`), `Init (alloc+zero):`, and `--- Execution ---` with `Time:` (seconds, MB/s, ns/pos), `Positions processed:` (with batch count and average positions/batch), `Candidates total:`, `Matches emitted:` (for `-pass2`..`-pass4`), `Estimated size:` (for `-pass3` / `-pass4`), and `Tokens:` + `Compressed size:` (for `-pass4`).
 
 ---

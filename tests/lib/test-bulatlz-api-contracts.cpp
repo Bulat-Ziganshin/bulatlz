@@ -172,7 +172,7 @@ void test_status_and_defaults() {
     assert(zdef.isa == BULATLZ_ISA_AUTO);
     assert(zdef.dict_size == (1u << 20));
     assert(zdef.block_size == 131072u);
-    assert(zdef.min_match_len == 5u);
+    assert(zdef.min_match_len == 3u);
     assert(zdef.max_match_len == 256u);
     assert(zdef.chain_len == 8u);
     assert(zdef.fast_match_len == 32u);
@@ -257,7 +257,7 @@ void test_status_and_defaults() {
                 assert(p.chain_len == e.chain);
                 assert(p.hash_bits == e.hash_bits);
                 assert(((uint64_t{1} << p.hash_bits) * p.chain_len * 8u) == e.table_bytes);
-                assert(p.min_match_len == 5u);
+                assert(p.min_match_len == 3u);
                 assert(p.max_match_len == 256u);
                 assert(p.block_size == 131072u);
                 assert(p.fast_match_len == 32u);
@@ -643,6 +643,8 @@ void test_error_codes(bool has_v3) {
         };
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.block_size = 131073u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.dict_size = (1u << 31) + 1u; });
+        expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.min_match_len = 2u; });
+        expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.min_match_len = 6u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.content_checksum = 2u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.chain_len = 32u; p.hash_bits = 28u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.content_checksum = 1u; });
@@ -671,10 +673,18 @@ void test_error_codes(bool has_v3) {
             assert(cctx.prepare(zp, SIZE_MAX) == BULATLZ_ERR_SRC_TOO_LARGE);
             assert(std::strlen(cctx.error_message()) > 0u);
 
+            zp.min_match_len = 5u;
+            assert(cctx.prepare(zp, z_max) == BULATLZ_OK);
+            assert(cctx.prepare(zp, z_max + 1u) == BULATLZ_ERR_SRC_TOO_LARGE);
+
+            const size_t d_max = size_t{1u} << 31;
+            zp.min_match_len   = 4u;
+            assert(cctx.prepare(zp, d_max) == BULATLZ_OK);
+            assert(cctx.prepare(zp, d_max + 1u) == BULATLZ_ERR_SRC_TOO_LARGE);
+
             bulatlz::Params dp = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
             dp.hash_bits       = 1u;
             dp.max_match_len   = UINT32_MAX;
-            const size_t d_max = size_t{1u} << 31;
             assert(cctx.prepare(dp, d_max) == BULATLZ_OK);
             assert(cctx.prepare(dp, d_max + 1u) == BULATLZ_ERR_SRC_TOO_LARGE);
             assert(std::strlen(cctx.error_message()) > 0u);
@@ -989,7 +999,7 @@ void test_diagnostic_passes_and_telemetry() {
     zp.pass = BULATLZ_PASS_CANDIDATES;
     assert(bulatlz_compress(cctx.raw(), &zp, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &zs1)
            == BULATLZ_OK);
-    assert(zs1.positions == payload.size() - zp.min_match_len);
+    assert(zs1.positions == payload.size() - 5u);
     assert(zs1.candidates > 0u);
 
     zp.pass = BULATLZ_PASS_MATCHES;
@@ -998,6 +1008,26 @@ void test_diagnostic_passes_and_telemetry() {
     assert(zs2.positions == zs1.positions);
     assert(zs2.candidates == zs1.candidates);
     assert(zs2.matches > 0u);
+
+    // Zstd N=5 shares identical Pass 1/2 output with Zstd N=3; N=4 switches to Pass 1 D=2
+    {
+        bulatlz::Params zp5 = zp;
+        zp5.min_match_len   = 5u;
+        bulatlz::Stats zs2_n5{};
+        assert(bulatlz_compress(cctx.raw(), &zp5, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &zs2_n5)
+               == BULATLZ_OK);
+        assert(zs2_n5.positions == zs2.positions);
+        assert(zs2_n5.candidates == zs2.candidates);
+        assert(zs2_n5.matches == zs2.matches);
+
+        bulatlz::Params zp4 = zp;
+        zp4.min_match_len   = 4u;
+        bulatlz::Stats zs2_n4{};
+        assert(bulatlz_compress(cctx.raw(), &zp4, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &zs2_n4)
+               == BULATLZ_OK);
+        assert(zs2_n4.positions == payload.size() - 4u);
+        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.pass1_prefetch == 2u);
+    }
 
     zp.pass = BULATLZ_PASS_PARSE;
     assert(bulatlz_compress(cctx.raw(), &zp, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &zs3)
@@ -1041,13 +1071,14 @@ void test_diagnostic_passes_and_telemetry() {
         std::vector<uint8_t> buf = make_text_like(pref_sz + src_sz, (codec == BULATLZ_CODEC_ZSTD) ? 1111u : 2222u);
         buf.resize(pref_sz + src_sz + rec_ov, 0x55u);
 
+        const uint32_t pass1_n = (pp.min_match_len == 3u) ? 5u : pp.min_match_len;
         bulatlz::Stats ps1{}, ps2{}, ps3{};
         pp.pass = BULATLZ_PASS_CANDIDATES;
         assert(cctx.compress_begin(pp, src_sz, BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
         assert(bulatlz_compress_chunk(cctx.raw(), buf.data(), pref_sz, src_sz, rec_ov, nullptr, 0u, nullptr,
                                       BULATLZ_END_FINISH, &ps1)
                == BULATLZ_OK);
-        assert(ps1.positions == src_sz - (pp.min_match_len - 1u));
+        assert(ps1.positions == src_sz - (pass1_n - 1u));
         assert(ps1.candidates > 0u);
 
         pp.pass = BULATLZ_PASS_MATCHES;

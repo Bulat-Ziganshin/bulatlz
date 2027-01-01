@@ -9,7 +9,7 @@
 
 static const bulatlz_codec_spec k_zstd_spec = {
     (1u << 20),                   /* default_dict_size (1 MiB) */
-    5u,                           /* default_min_match_len */
+    3u,                           /* default_min_match_len */
     256u,                         /* default_max_match_len */
     (uint32_t)BZS_MAX_BLOCK_SIZE, /* default_block_size (128 KiB) */
     8u,                           /* default_chain_len */
@@ -26,7 +26,8 @@ static const bulatlz_codec_spec k_zstd_spec = {
     "Zstd output buffer overflow",
     true,                         /* supports_content_checksum */
     false,                        /* flush_emits_bytes */
-    true                          /* supports_raw_blocks */
+    true,                         /* supports_raw_blocks */
+    true                          /* supports_min_match_3 */
 };
 
 /*
@@ -460,6 +461,10 @@ bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                     
     return true;
 }
 
+static inline bool zstd_use_s3(const bulatlz_resolved_params* p) {
+    return (p->min_match_len == 3u);
+}
+
 static size_t zstd_compress_bound(size_t src_size, uint32_t eff_block) {
     return bzs_compress_bound(src_size, eff_block);
 }
@@ -469,7 +474,7 @@ static bulatlz_status zstd_prepare_codec(bulatlz_mf_workspace*          ws,
                                          const bulatlz_resolved_params* p,
                                          uint32_t                       max_blk_len) {
     bulatlz_zstd_pipeline* const pipe = (bulatlz_zstd_pipeline*)codec_pipe;
-    if (p->pass >= 3u && max_blk_len > 0u) {
+    if (p->pass >= 3u && zstd_use_s3(p) && max_blk_len > 0u) {
         bool reallocated = false;
         if (!bulatlz_aligned_buf_ensure_capacity(&pipe->ht3,
                                                  BULATLZ_OPT_ZSTD_HT3_BYTES,
@@ -525,14 +530,15 @@ static bulatlz_status zstd_begin_codec(bulatlz_mf_workspace*          ws,
     const bool                   is_raw_blocks = ((flags & (uint32_t)BULATLZ_STREAM_RAW_BLOCKS) != 0u);
 
     pipe->frame_started       = false;
+    pipe->use_s3              = zstd_use_s3(p);
     pipe->ht3_prev_hashed_end = 0u;
-    if (p->pass >= 3u && pipe->ht3_dirty && pipe->ht3.ptr != NULL) {
+    if (p->pass >= 3u && pipe->use_s3 && pipe->ht3_dirty && pipe->ht3.ptr != NULL) {
         bulatlz_aligned_buf_zero(&pipe->ht3, BULATLZ_OPT_ZSTD_HT3_BYTES);
         pipe->ht3_dirty = false;
     }
     if (p->pass >= 4u) {
         bulatlz_zstd_adaptive_price_init(&pipe->price_state, &pipe->parser_prices,
-                                         BULATLZ_OPT_ZSTD_MIN_LEN, p->max_match_len);
+                                         p->min_match_len, p->max_match_len);
         bulatlz_match_buf_clear(&ws->blk_matches);
         if (is_raw_blocks) {
             const uint32_t window_log = bulatlz_zstd_window_log_u64(
@@ -546,7 +552,7 @@ static bulatlz_status zstd_begin_codec(bulatlz_mf_workspace*          ws,
         }
         /* For BULATLZ_STREAM_DEFAULT, bzs_begin_frame() is deferred to chunk 0 so prefix_size feeds window_log. */
     } else if (p->pass >= 3u) {
-        bulatlz_init_zstd_default_prices(&pipe->parser_prices, BULATLZ_OPT_ZSTD_MIN_LEN, p->max_match_len);
+        bulatlz_init_zstd_default_prices(&pipe->parser_prices, p->min_match_len, p->max_match_len);
     }
     return BULATLZ_OK;
 }
@@ -803,75 +809,96 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
                              const bulatlz_resolved_params* p,
                              const bulatlz_chunk_plan*      plan,
                              const bulatlz_mf_runner*       runner) {
-    bulatlz_zstd_pipeline* const pipe        = (bulatlz_zstd_pipeline*)codec_pipe;
-    const uint32_t* const        out_cur     = bulatlz_aligned_buf_u32(&ws->matches);
-    const uint32_t* const        out_match   = out_cur + BULATLZ_OUT_STRIDE_U32;
-    const uint32_t* const        out_len     = out_cur + 2u * BULATLZ_OUT_STRIDE_U32;
-    uint32_t* const              ht3         = bulatlz_aligned_buf_u32(&pipe->ht3);
-    const uint32_t               ht3_limit   = (runner->logical_end >= BULATLZ_OPT_ZSTD_MIN_LEN)
-                                                   ? (runner->logical_end - (BULATLZ_OPT_ZSTD_MIN_LEN - 1u))
-                                                   : 0u;
-    const uint32_t               ht3_pfx_end = (plan->src_offset < ht3_limit) ? plan->src_offset : ht3_limit;
+    bulatlz_zstd_pipeline* const pipe      = (bulatlz_zstd_pipeline*)codec_pipe;
+    const uint32_t* const        out_cur   = bulatlz_aligned_buf_u32(&ws->matches);
+    const uint32_t* const        out_match = out_cur + BULATLZ_OUT_STRIDE_U32;
+    const uint32_t* const        out_len   = out_cur + 2u * BULATLZ_OUT_STRIDE_U32;
 
-    if (plan->table_action == BULATLZ_TABLE_RESET) {
-        if (pipe->ht3_dirty) {
-            bulatlz_aligned_buf_zero(&pipe->ht3, BULATLZ_OPT_ZSTD_HT3_BYTES);
-            pipe->ht3_dirty = false;
-        }
-        if (ht3_pfx_end > 0u) {
-            zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, 0u, ht3_pfx_end);
-            pipe->ht3_dirty = true;
-        }
-        pipe->ht3_prev_hashed_end = ht3_pfx_end;
-    } else if (plan->table_action == BULATLZ_TABLE_SHIFT) {
-        const uint32_t ins_start = (pipe->ht3_prev_hashed_end > plan->buf_logical_start)
-                                       ? pipe->ht3_prev_hashed_end
-                                       : plan->buf_logical_start;
-        if (ins_start < ht3_pfx_end) {
-            zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
-            pipe->ht3_dirty           = true;
-            pipe->ht3_prev_hashed_end = ht3_pfx_end;
-        }
-    } else {
-        /* BULATLZ_TABLE_AGE */
-        const uint32_t delta       = plan->age_delta;
-        const uint32_t aged_hashed = (pipe->ht3_prev_hashed_end > delta)
-                                         ? (pipe->ht3_prev_hashed_end - delta)
-                                         : 0u;
-        if (pipe->ht3_dirty && delta > 0u) {
-            uint32_t i;
-            for (i = 0u; i < BULATLZ_OPT_ZSTD_HT3_ENTRIES; ++i) {
-                const uint32_t v = ht3[i];
-                ht3[i]           = (v > delta) ? (v - delta) : 0u;
-            }
-        }
-        if (aged_hashed < ht3_pfx_end) {
-            zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, aged_hashed, ht3_pfx_end);
-            pipe->ht3_dirty           = true;
-            pipe->ht3_prev_hashed_end = ht3_pfx_end;
-        } else {
-            pipe->ht3_prev_hashed_end = aged_hashed;
-        }
+    pipe->use_s3 = zstd_use_s3(p);
+
+    if (!pipe->use_s3) {
+        pipe->p3_fn = (p->parser_k == 3u)
+                          ? &bulatlz_asm_opt_parser_zstd_k3_avx2
+                          : ((p->parser_k == 4u)
+                                 ? &bulatlz_asm_opt_parser_zstd_k4_avx2
+                                 : &bulatlz_asm_opt_parser_zstd_k5_avx2);
+        memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
+        pipe->parser_ctx.src       = (const uint8_t*)runner->src_virt_base;
+        pipe->parser_ctx.match_cur = out_cur;
+        pipe->parser_ctx.match_pos = out_match;
+        pipe->parser_ctx.match_len = out_len;
+        pipe->parser_ctx.prices    = &pipe->parser_prices;
+        bulatlz_reset_opt_parser_zstd_block(&pipe->parser_ctx);
+        return;
     }
 
-    pipe->chunk_real_buf          = runner->real_buf;
-    pipe->chunk_buf_logical_start = runner->buf_logical_start;
-    pipe->chunk_logical_end       = runner->logical_end;
+    {
+        uint32_t* const ht3         = bulatlz_aligned_buf_u32(&pipe->ht3);
+        const uint32_t  ht3_limit   = (runner->logical_end >= BULATLZ_OPT_ZSTD_MIN_LEN)
+                                          ? (runner->logical_end - (BULATLZ_OPT_ZSTD_MIN_LEN - 1u))
+                                          : 0u;
+        const uint32_t  ht3_pfx_end = (plan->src_offset < ht3_limit) ? plan->src_offset : ht3_limit;
 
-    pipe->p3_fn = (p->parser_k == 3u)
-                      ? &bulatlz_asm_opt_parser_zstd_s3_k3_avx2
-                      : ((p->parser_k == 4u)
-                             ? &bulatlz_asm_opt_parser_zstd_s3_k4_avx2
-                             : &bulatlz_asm_opt_parser_zstd_s3_k5_avx2);
-    memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
-    pipe->parser_ctx.src            = (const uint8_t*)runner->src_virt_base;
-    pipe->parser_ctx.match_cur      = out_cur;
-    pipe->parser_ctx.match_pos      = out_match;
-    pipe->parser_ctx.match_len      = out_len;
-    pipe->parser_ctx.prices         = &pipe->parser_prices;
-    pipe->parser_ctx.short_max_dist = (p->dict_size > 1u) ? (p->dict_size - 1u) : 0u;
-    pipe->parser_ctx.ht3            = ht3;
-    bulatlz_reset_opt_parser_zstd_block(&pipe->parser_ctx);
+        if (plan->table_action == BULATLZ_TABLE_RESET) {
+            if (pipe->ht3_dirty) {
+                bulatlz_aligned_buf_zero(&pipe->ht3, BULATLZ_OPT_ZSTD_HT3_BYTES);
+                pipe->ht3_dirty = false;
+            }
+            if (ht3_pfx_end > 0u) {
+                zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, 0u, ht3_pfx_end);
+                pipe->ht3_dirty = true;
+            }
+            pipe->ht3_prev_hashed_end = ht3_pfx_end;
+        } else if (plan->table_action == BULATLZ_TABLE_SHIFT) {
+            const uint32_t ins_start = (pipe->ht3_prev_hashed_end > plan->buf_logical_start)
+                                           ? pipe->ht3_prev_hashed_end
+                                           : plan->buf_logical_start;
+            if (ins_start < ht3_pfx_end) {
+                zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
+                pipe->ht3_dirty           = true;
+                pipe->ht3_prev_hashed_end = ht3_pfx_end;
+            }
+        } else {
+            /* BULATLZ_TABLE_AGE */
+            const uint32_t delta       = plan->age_delta;
+            const uint32_t aged_hashed = (pipe->ht3_prev_hashed_end > delta)
+                                             ? (pipe->ht3_prev_hashed_end - delta)
+                                             : 0u;
+            if (pipe->ht3_dirty && delta > 0u) {
+                uint32_t i;
+                for (i = 0u; i < BULATLZ_OPT_ZSTD_HT3_ENTRIES; ++i) {
+                    const uint32_t v = ht3[i];
+                    ht3[i]           = (v > delta) ? (v - delta) : 0u;
+                }
+            }
+            if (aged_hashed < ht3_pfx_end) {
+                zstd_ht3_warmup_range(ht3, plan->real_buf, plan->buf_logical_start, aged_hashed, ht3_pfx_end);
+                pipe->ht3_dirty           = true;
+                pipe->ht3_prev_hashed_end = ht3_pfx_end;
+            } else {
+                pipe->ht3_prev_hashed_end = aged_hashed;
+            }
+        }
+
+        pipe->chunk_real_buf          = runner->real_buf;
+        pipe->chunk_buf_logical_start = runner->buf_logical_start;
+        pipe->chunk_logical_end       = runner->logical_end;
+
+        pipe->p3_fn = (p->parser_k == 3u)
+                          ? &bulatlz_asm_opt_parser_zstd_s3_k3_avx2
+                          : ((p->parser_k == 4u)
+                                 ? &bulatlz_asm_opt_parser_zstd_s3_k4_avx2
+                                 : &bulatlz_asm_opt_parser_zstd_s3_k5_avx2);
+        memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
+        pipe->parser_ctx.src            = (const uint8_t*)runner->src_virt_base;
+        pipe->parser_ctx.match_cur      = out_cur;
+        pipe->parser_ctx.match_pos      = out_match;
+        pipe->parser_ctx.match_len      = out_len;
+        pipe->parser_ctx.prices         = &pipe->parser_prices;
+        pipe->parser_ctx.short_max_dist = (p->dict_size > 1u) ? (p->dict_size - 1u) : 0u;
+        pipe->parser_ctx.ht3            = ht3;
+        bulatlz_reset_opt_parser_zstd_block(&pipe->parser_ctx);
+    }
 }
 
 static uint64_t zstd_run_parser_step(bulatlz_mf_workspace* ws,
@@ -880,64 +907,75 @@ static uint64_t zstd_run_parser_step(bulatlz_mf_workspace* ws,
                                      uint32_t              pos_end,
                                      uint32_t              block_start) {
     bulatlz_zstd_pipeline* const pipe = (bulatlz_zstd_pipeline*)codec_pipe;
-    const uint32_t               safe_asm_end =
-        (pipe->chunk_logical_end >= BULATLZ_OPT_ZSTD_SHORT_MAX_LEN)
-            ? (pipe->chunk_logical_end - (BULATLZ_OPT_ZSTD_SHORT_MAX_LEN - 1u))
-            : 0u;
-    const uint32_t               asm_end   = (pos_end < safe_asm_end) ? pos_end : safe_asm_end;
-    const uint32_t               ht3_limit =
-        (pipe->chunk_logical_end >= BULATLZ_OPT_ZSTD_MIN_LEN)
-            ? (pipe->chunk_logical_end - (BULATLZ_OPT_ZSTD_MIN_LEN - 1u))
-            : 0u;
-    uint64_t                     cost;
 
-    pipe->parser_ctx.match_idx = 0u;
-
-    if (pos_start < asm_end) {
+    if (!pipe->use_s3) {
         pipe->parser_ctx.pos_start  = pos_start;
-        pipe->parser_ctx.pos_end    = asm_end;
+        pipe->parser_ctx.pos_end    = pos_end;
+        pipe->parser_ctx.match_idx  = 0u;
+        pipe->parser_ctx.best_flags = ws->best_dp_bytes + (pos_start - block_start);
+        return pipe->p3_fn(&pipe->parser_ctx);
+    }
+
+    {
+        const uint32_t safe_asm_end =
+            (pipe->chunk_logical_end >= BULATLZ_OPT_ZSTD_SHORT_MAX_LEN)
+                ? (pipe->chunk_logical_end - (BULATLZ_OPT_ZSTD_SHORT_MAX_LEN - 1u))
+                : 0u;
+        const uint32_t asm_end   = (pos_end < safe_asm_end) ? pos_end : safe_asm_end;
+        const uint32_t ht3_limit =
+            (pipe->chunk_logical_end >= BULATLZ_OPT_ZSTD_MIN_LEN)
+                ? (pipe->chunk_logical_end - (BULATLZ_OPT_ZSTD_MIN_LEN - 1u))
+                : 0u;
+        uint64_t       cost;
+
+        pipe->parser_ctx.match_idx = 0u;
+
+        if (pos_start < asm_end) {
+            pipe->parser_ctx.pos_start  = pos_start;
+            pipe->parser_ctx.pos_end    = asm_end;
+            pipe->parser_ctx.best_flags = ws->best_dp_bytes + (pos_start - block_start);
+            pipe->parser_ctx.short_dist = pipe->short_dist + (pos_start - block_start);
+            cost                        = pipe->p3_fn(&pipe->parser_ctx);
+            pipe->ht3_dirty             = true;
+            if (asm_end > pipe->ht3_prev_hashed_end) {
+                pipe->ht3_prev_hashed_end = asm_end;
+            }
+            if (asm_end < pos_end) {
+                const uint32_t hashed       = (pos_end < ht3_limit) ? pos_end : ht3_limit;
+                pipe->parser_ctx.pos_start  = asm_end;
+                pipe->parser_ctx.pos_end    = pos_end;
+                pipe->parser_ctx.best_flags = ws->best_dp_bytes + (asm_end - block_start);
+                pipe->parser_ctx.short_dist = pipe->short_dist + (asm_end - block_start);
+                cost                        = zstd_opt_parser_s3_tail_c(&pipe->parser_ctx,
+                                                                        pipe->chunk_real_buf,
+                                                                        pipe->chunk_buf_logical_start,
+                                                                        pipe->chunk_logical_end);
+                if (asm_end < hashed && hashed > pipe->ht3_prev_hashed_end) {
+                    pipe->ht3_prev_hashed_end = hashed;
+                }
+            }
+            return cost;
+        }
+
+        pipe->parser_ctx.pos_start  = pos_start;
+        pipe->parser_ctx.pos_end    = pos_end;
         pipe->parser_ctx.best_flags = ws->best_dp_bytes + (pos_start - block_start);
         pipe->parser_ctx.short_dist = pipe->short_dist + (pos_start - block_start);
-        cost                        = pipe->p3_fn(&pipe->parser_ctx);
-        pipe->ht3_dirty             = true;
-        if (asm_end > pipe->ht3_prev_hashed_end) {
-            pipe->ht3_prev_hashed_end = asm_end;
-        }
-        if (asm_end < pos_end) {
-            const uint32_t hashed       = (pos_end < ht3_limit) ? pos_end : ht3_limit;
-            pipe->parser_ctx.pos_start  = asm_end;
-            pipe->parser_ctx.pos_end    = pos_end;
-            pipe->parser_ctx.best_flags = ws->best_dp_bytes + (asm_end - block_start);
-            pipe->parser_ctx.short_dist = pipe->short_dist + (asm_end - block_start);
-            cost                        = zstd_opt_parser_s3_tail_c(&pipe->parser_ctx,
-                                                                    pipe->chunk_real_buf,
-                                                                    pipe->chunk_buf_logical_start,
-                                                                    pipe->chunk_logical_end);
-            if (asm_end < hashed && hashed > pipe->ht3_prev_hashed_end) {
-                pipe->ht3_prev_hashed_end = hashed;
+        cost                        = zstd_opt_parser_s3_tail_c(&pipe->parser_ctx,
+                                                                pipe->chunk_real_buf,
+                                                                pipe->chunk_buf_logical_start,
+                                                                pipe->chunk_logical_end);
+        if (pos_start < pos_end) {
+            const uint32_t hashed = (pos_end < ht3_limit) ? pos_end : ht3_limit;
+            if (pos_start < hashed) {
+                pipe->ht3_dirty = true;
+                if (hashed > pipe->ht3_prev_hashed_end) {
+                    pipe->ht3_prev_hashed_end = hashed;
+                }
             }
         }
         return cost;
     }
-
-    pipe->parser_ctx.pos_start  = pos_start;
-    pipe->parser_ctx.pos_end    = pos_end;
-    pipe->parser_ctx.best_flags = ws->best_dp_bytes + (pos_start - block_start);
-    pipe->parser_ctx.short_dist = pipe->short_dist + (pos_start - block_start);
-    cost                        = zstd_opt_parser_s3_tail_c(&pipe->parser_ctx,
-                                                            pipe->chunk_real_buf,
-                                                            pipe->chunk_buf_logical_start,
-                                                            pipe->chunk_logical_end);
-    if (pos_start < pos_end) {
-        const uint32_t hashed = (pos_end < ht3_limit) ? pos_end : ht3_limit;
-        if (pos_start < hashed) {
-            pipe->ht3_dirty = true;
-            if (hashed > pipe->ht3_prev_hashed_end) {
-                pipe->ht3_prev_hashed_end = hashed;
-            }
-        }
-    }
-    return cost;
 }
 
 static bulatlz_status zstd_finish_block(bulatlz_mf_workspace*  ws,
@@ -967,7 +1005,7 @@ static bulatlz_status zstd_finish_block(bulatlz_mf_workspace*  ws,
                                                  ws->blk_matches.size,
                                                  blk->runner->real_buf,
                                                  blk->runner->buf_logical_start,
-                                                 pipe->short_dist,
+                                                 pipe->use_s3 ? pipe->short_dist : NULL,
                                                  &pipe->parser_prices,
                                                  &pipe->block_seqs,
                                                  &last_lits,
@@ -986,7 +1024,7 @@ static bulatlz_status zstd_finish_block(bulatlz_mf_workspace*  ws,
                                pipe->block_seqs.data,
                                pipe->block_seqs.size,
                                last_lits,
-                               (uint32_t)BZS_MIN_MATCH_LEN,
+                               blk->params->min_match_len,
                                is_final,
                                false);
     if (written == 0u || bzs_has_error(pipe->encoder_state)) {

@@ -11,7 +11,7 @@
 //                                                cross-codec workspace reuse and incremental hash-table zeroing
 //   - test_overrun_parity_and_short_matches    : bit-exact parity across src_overrun 0..128/SIZE_MAX and padding fills,
 //                                                C++ no-overrun overloads, short-buffer (7..64 B) match finding,
-//                                                and Zstd N=5 inline 3/4-byte short-match compression & dict_size=1
+//                                                Zstd N=3 inline 3/4-byte short-match vs N=4/N=5 pure Pass 3, and dict_size=1
 
 #include <algorithm>
 #include <cassert>
@@ -229,10 +229,10 @@ void test_zstd_roundtrip_and_matrix() {
         }
     }
 
-    // 5. Parameter matrix: N in {4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {3, 4, 5} (K=3..5 bit-identical)
+    // 5. Parameter matrix: N in {3, 4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {3, 4, 5} (K=3..5 bit-identical)
     {
         std::vector<uint8_t> payload = make_text_like(96u * 1024u, 2027u);
-        for (uint32_t N : {4u, 5u}) {
+        for (uint32_t N : {3u, 4u, 5u}) {
             for (uint32_t W : {8u, 16u, 32u}) {
                 for (uint32_t M : {32u, 64u}) {
                     std::vector<uint8_t> ref_frame;
@@ -330,7 +330,7 @@ void test_zero_init_defaults_and_level_roundtrip() {
     bulatlz::Compressor comp;
     assert(comp.valid());
 
-    // 1. Zero-initialized params resolve to N=5 (D=64/32) for Zstd and N=4 (D=2) for DEFLATE
+    // 1. Zero-initialized params resolve to N=3 (Pass 1 N=5, D=64/32) for Zstd and N=4 (D=2) for DEFLATE
     {
         bulatlz::CctxInfo info{};
 
@@ -609,7 +609,10 @@ void test_overrun_parity_and_short_matches() {
         const bulatlz_codec        codecs[2]  = {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD};
 
         for (size_t ci = 0u; ci < 2u; ++ci) {
-            for (uint32_t N : {4u, 5u}) {
+            for (uint32_t N : {3u, 4u, 5u}) {
+                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && N == 3u) {
+                    continue;
+                }
                 for (uint32_t W : {8u, 16u, 32u}) {
                     for (uint32_t M : {32u, 64u}) {
                         bulatlz::Params p = bulatlz::default_params(codecs[ci]);
@@ -752,7 +755,8 @@ void test_overrun_parity_and_short_matches() {
         }
     }
 
-    // 3. Zstd with N=5 finds genuine 3- and 4-byte matches via inline ht3 when zero >=5-byte repeats exist
+    // 3. Zstd Pass 3 dispatch: N=3 uses inline ht3 (3/4-byte matches on Pass 1 N=5),
+    //    while N=4 and N=5 use the pure Pass 3 parser without ht3 (plus cctx reuse across N=3/4/5).
     {
         // Collect unique separator bytes disjoint from {'A','B','C','D','X','Y','Z'}.
         // Every non-separator run is <= 4 bytes, so every 5-byte window contains a unique
@@ -802,7 +806,7 @@ void test_overrun_parity_and_short_matches() {
         for (size_t pi = 0u; pi < 2u; ++pi) {
             const std::vector<uint8_t>& payload = *short_payloads[pi];
             bulatlz::Params             zp      = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
-            zp.min_match_len                    = 5u;
+            assert(zp.min_match_len == 3u);
 
             const size_t         bound = bulatlz::compress_bound(zp, payload.size());
             std::vector<uint8_t> dst0(bound);
@@ -832,6 +836,51 @@ void test_overrun_parity_and_short_matches() {
                 assert(std::memcmp(dst128.data(), dst0.data(), sz0) == 0);
                 assert(st128.matches == 0u);
                 assert(st128.match_tokens == st0.match_tokens);
+            }
+
+            // N=5 uses pure Pass 3 without ht3: zero >= 5-byte repeats -> zero matches & zero match tokens
+            {
+                bulatlz::Params      zp5 = zp;
+                zp5.min_match_len        = 5u;
+                std::vector<uint8_t> dst5(bound);
+                size_t               sz5 = 0u;
+                bulatlz::Stats       st5{};
+                assert(comp.compress(zp5, payload.data(), payload.size(), dst5.data(), dst5.size(), sz5, &st5)
+                       == BULATLZ_OK);
+                assert(st5.matches == 0u);
+                assert(st5.match_tokens == 0u);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                verify_zstd_decompress(dst5.data(), sz5, payload);
+#endif
+            }
+
+            // N=4 uses Pass 1 (N=4) + pure Pass 3 without ht3: finds 4-byte repeats, zero on 3-byte-only payload
+            {
+                bulatlz::Params      zp4 = zp;
+                zp4.min_match_len        = 4u;
+                std::vector<uint8_t> dst4(bound);
+                size_t               sz4 = 0u;
+                bulatlz::Stats       st4{};
+                assert(comp.compress(zp4, payload.data(), payload.size(), dst4.data(), dst4.size(), sz4, &st4)
+                       == BULATLZ_OK);
+                if (pi == 0u) {
+                    assert(st4.matches > 0u && st4.match_tokens > 0u && sz4 < payload.size());
+                } else {
+                    assert(st4.matches == 0u && st4.match_tokens == 0u);
+                }
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                verify_zstd_decompress(dst4.data(), sz4, payload);
+#endif
+            }
+
+            // Switching back from N=4/5 to N=3 on the same cctx re-zeroes dirty ht3 and stays bit-exact
+            {
+                std::vector<uint8_t> dst_again(bound);
+                size_t               sz_again = 0u;
+                assert(comp.compress(zp, payload.data(), payload.size(),
+                                     dst_again.data(), dst_again.size(), sz_again)
+                       == BULATLZ_OK);
+                assert(sz_again == sz0 && std::memcmp(dst_again.data(), dst0.data(), sz0) == 0);
             }
 
             // dict_size == 1 disables both Pass 1 and ht3 short matches (short_max_dist == 0)

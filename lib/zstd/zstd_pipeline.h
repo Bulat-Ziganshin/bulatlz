@@ -183,6 +183,7 @@ typedef struct bulatlz_zstd_pipeline {
     uint32_t                          chunk_logical_end;
     uint32_t                          ht3_prev_hashed_end;
     bool                              ht3_dirty;
+    bool                              use_s3;
     bool                              frame_started;
 } bulatlz_zstd_pipeline;
 

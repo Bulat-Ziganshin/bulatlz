@@ -121,7 +121,7 @@ typedef struct bulatlz_params {
     uint32_t dict_size;        /* Dictionary window in bytes; 0 = default (32768 DEFLATE, 1 MiB Zstd) */
     uint32_t hash_bits;        /* Log2 hash-table rows (1..29 for W=8, 1..28 for W=16, 1..27 for W=32); 0 = auto */
     uint32_t block_size;       /* Optimal parser / codec block size; 0 = default (131072) */
-    uint32_t min_match_len;    /* Match-finder min length N (4 or 5); 0 = default (4 DEFLATE, 5 Zstd) */
+    uint32_t min_match_len;    /* Minimum match length N (3, 4, or 5 for Zstd; 4 or 5 for DEFLATE); 0 = default (4 DEFLATE, 3 Zstd) */
     uint32_t max_match_len;    /* Match-finder max length (N..UINT32_MAX, >= fast_match_len when pass >= 2); 0 = default (258 DEFLATE, 256 Zstd) */
     uint32_t chain_len;        /* Hash-table row width W (8, 16, or 32); 0 = default (8); table bytes = (1ULL << hash_bits) * W * 8 */
     uint32_t fast_match_len;   /* Pass 2 fast compare width M (32 or 64); 0 = default (32) */
@@ -134,7 +134,7 @@ typedef struct bulatlz_cctx_info {
     uint64_t hash_table_bytes; /* Resolved hash table size in bytes (hash_table_rows * chain_len * 8; skipped on 0-byte streams) */
     uint64_t hash_table_rows;  /* Number of hash table rows (1ULL << hash_bits) */
     uint32_t hash_bits;        /* Resolved hash table exponent */
-    uint32_t pass1_prefetch;   /* Effective Pass 1 prefetch distance (2 for N=4, 64 for N=5 W=8/16, 32 for N=5 W=32) */
+    uint32_t pass1_prefetch;   /* Effective Pass 1 prefetch distance (2 for N=4; 64 for W=8/16 or 32 for W=32 when N=3 or N=5) */
     uint32_t batch_cand_cap;   /* Internal per-batch candidate capacity */
 } bulatlz_cctx_info;
 

@@ -260,8 +260,13 @@ inline bool resolve_params(bulatlz::Codec        codec,
     }
 
     const uint32_t min_match = ov.has_min_match ? ov.min_match_len : base.min_match_len;
-    if (min_match != 4u && min_match != 5u) {
-        err = "min_match_len (mml/n) must be 4 or 5";
+    if (codec == BULATLZ_CODEC_ZSTD) {
+        if (min_match != 3u && min_match != 4u && min_match != 5u) {
+            err = "Zstd min_match_len (mml/n) must be 3, 4, or 5";
+            return false;
+        }
+    } else if (min_match != 4u && min_match != 5u) {
+        err = "DEFLATE min_match_len (mml/n) must be 4 or 5";
         return false;
     }
 
@@ -392,7 +397,7 @@ inline bool params_equal(const bulatlz::Params& a, const bulatlz::Params& b) noe
 /*
  * Maximum logical span (prefix + src_size) accepted by libbulatlz per call:
  *   - min_match_len == 4 (Pass 1 N=4): 2 GiB (0x80000000)
- *   - min_match_len == 5 (Pass 1 N=5): UINT32_MAX - 1 (0xFFFFFFFE)
+ *   - min_match_len == 3 or 5 (Pass 1 N=5): UINT32_MAX - 1 (0xFFFFFFFE)
  */
 inline uint64_t max_input_size_for_params(const bulatlz::Params& p) noexcept {
     if (p.min_match_len == 4u) {

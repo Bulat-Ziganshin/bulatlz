@@ -522,7 +522,7 @@ void test_guard_page_overrun_and_dst_bounds() {
         GuardPageBuf               dst_guard(64u * 1024u);
 
         const bulatlz_codec codecs[2] = {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD};
-        const uint32_t      ns[2]     = {4u, 5u};
+        const uint32_t      ns[3]     = {3u, 4u, 5u};
         const uint32_t      ws[3]     = {8u, 16u, 32u};
         const uint32_t      ms[2]     = {32u, 64u};
         const bulatlz_pass  passes[4] = {
@@ -538,7 +538,10 @@ void test_guard_page_overrun_and_dst_bounds() {
             const uint8_t               pad_val = (ii == 0u) ? static_cast<uint8_t>('A') : static_cast<uint8_t>(0xAAu);
 
             for (size_t ci = 0u; ci < 2u; ++ci) {
-                for (size_t ni = 0u; ni < 2u; ++ni) {
+                for (size_t ni = 0u; ni < 3u; ++ni) {
+                    if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
+                        continue;
+                    }
                     for (size_t wi = 0u; wi < 3u; ++wi) {
                         for (size_t mi = 0u; mi < 2u; ++mi) {
                             const uint32_t max_lens[3] = {ms[mi], (codecs[ci] == BULATLZ_CODEC_DEFLATE) ? 258u : 256u, 65536u};
@@ -616,7 +619,10 @@ void test_guard_page_overrun_and_dst_bounds() {
         for (size_t si = 0u; si < sizeof(edge_sizes) / sizeof(edge_sizes[0]); ++si) {
             const size_t sz = edge_sizes[si];
             for (size_t ci = 0u; ci < 2u; ++ci) {
-                for (size_t ni = 0u; ni < 2u; ++ni) {
+                for (size_t ni = 0u; ni < 3u; ++ni) {
+                    if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
+                        continue;
+                    }
                     for (size_t wi = 0u; wi < 3u; ++wi) {
                         bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                         p.min_match_len   = ns[ni];
@@ -658,10 +664,10 @@ void test_guard_page_overrun_and_dst_bounds() {
             }
         }
 
-        // Sweep all 14 partial src_overrun thresholds on a fixed 512 B payload across all 6 (N, W) x M
+        // Sweep all 14 partial src_overrun thresholds on a fixed 512 B payload across all Zstd (N, W) x M
         for (size_t oi = 0u; oi < sizeof(partial_ovs) / sizeof(partial_ovs[0]); ++oi) {
             const size_t ov = partial_ovs[oi];
-            for (size_t ni = 0u; ni < 2u; ++ni) {
+            for (size_t ni = 0u; ni < 3u; ++ni) {
                 for (size_t wi = 0u; wi < 3u; ++wi) {
                     bulatlz::Params p = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
                     p.min_match_len   = ns[ni];
@@ -692,7 +698,10 @@ void test_guard_page_overrun_and_dst_bounds() {
             const size_t               sand_cap = sand_buf.usable_bytes();
 
             for (size_t ci = 0u; ci < 2u; ++ci) {
-                for (size_t ni = 0u; ni < 2u; ++ni) {
+                for (size_t ni = 0u; ni < 3u; ++ni) {
+                    if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
+                        continue;
+                    }
                     for (size_t wi = 0u; wi < 3u; ++wi) {
                         const size_t ov_modes[2] = {0u, 128u};
                         for (size_t omi = 0u; omi < 2u; ++omi) {
@@ -789,7 +798,10 @@ void test_guard_page_overrun_and_dst_bounds() {
             {
                 const size_t tiny_chunk_sizes[] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 32u, 64u, 71u};
                 for (size_t ci = 0u; ci < 2u; ++ci) {
-                    for (size_t ni = 0u; ni < 2u; ++ni) {
+                    for (size_t ni = 0u; ni < 3u; ++ni) {
+                        if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
+                            continue;
+                        }
                         for (size_t wi = 0u; wi < 3u; ++wi) {
                             bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                             p.min_match_len   = ns[ni];

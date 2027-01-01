@@ -39,7 +39,7 @@ blz [OPTIONS...] [INPUT... | -] [-o OUTPUT]
 
 blz supports compression levels -8 through -15; passing a level outside this range (such as -3 or -19) exits with an error.
 
-### Zstandard (default: N=5, max_match_len=256, block_size=128 KiB, M=32, K=3)
+### Zstandard (default: N=3, max_match_len=256, block_size=128 KiB, M=32, K=3)
 
 Each level uses the smallest chain width W (8, 16, or 32) that beats libzstd 1.6.0 compression ratio on enwik8 at equal dictionary size and equal-or-smaller match-finder table memory:
 
@@ -132,7 +132,7 @@ Parameters are passed as a comma-separated list of `key=value` pairs. Options ma
 | hashBits, hb | hash_bits directly | Log2 of hash-table **rows**: 1..29 (W=8), 1..28 (W=16), 1..27 (W=32). |
 | searchLog, slog | chain_len = 1u << N | Log2 of row width W: 3 (W=8), 4 (W=16), or 5 (W=32). |
 | chain, w | chain_len (W) | Hash-table row width: 8, 16, or 32. |
-| minMatch, mml, n | min_match_len (N) | Minimum match length: 4 or 5. |
+| minMatch, mml, n | min_match_len (N) | Minimum match length: 3 (default), 4, or 5 for Zstd; 4 (default) or 5 for DEFLATE. For Zstd, 3 enables 3–8-byte short-match lookup in the parser, while 4 and 5 skip it for faster parsing (see [library.md](library.md#parameter-tuning-guide)). |
 | maxMatch, m | max_match_len | Maximum match length (>= max(N, M)). |
 | blockSize, block, b | block_size | Parser/codec block size in bytes (1..131072 Zstd; 1..(1<<22)-2 DEFLATE). |
 | fastMatch, x, M | fast_match_len (M) | Pass 2 SIMD compare width: 32 or 64 (M is case-sensitive to avoid collision with m). |

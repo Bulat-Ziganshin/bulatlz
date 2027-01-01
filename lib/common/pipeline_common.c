@@ -68,6 +68,7 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
     bulatlz_status st;
     uint32_t       pass;
     uint32_t       N;
+    uint32_t       pass1_N;
     uint32_t       W;
     uint32_t       M;
     uint32_t       K;
@@ -97,10 +98,16 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
     }
 
     N = (raw->min_match_len != 0u) ? raw->min_match_len : spec->default_min_match_len;
-    if (N != 4u && N != 5u) {
+    if (spec->supports_min_match_3) {
+        if (N != 3u && N != 4u && N != 5u) {
+            ws->last_error = "min_match_len must be 3, 4, or 5";
+            return BULATLZ_ERR_INVALID_PARAM;
+        }
+    } else if (N != 4u && N != 5u) {
         ws->last_error = "min_match_len must be 4 or 5";
         return BULATLZ_ERR_INVALID_PARAM;
     }
+    pass1_N = (N == 3u) ? 5u : N;
 
     W = (raw->chain_len != 0u) ? raw->chain_len : spec->default_chain_len;
     if (W != 8u && W != 16u && W != 32u) {
@@ -175,18 +182,19 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
     out->dict_size        = dict_size;
     out->hash_bits        = hash_bits;
     out->block_size       = block_size;
-    out->min_match_len    = N;
-    out->max_match_len    = max_len;
-    out->chain_len        = W;
-    out->fast_match_len   = M;
-    out->parser_k         = K;
-    out->pass1_prefetch   = (N == 4u)
-                                ? 2u
-                                : ((W == 32u) ? BULATLZ_PASS1_W32_PREFETCH_DIST : BULATLZ_PASS1_PREFETCH_DIST);
-    out->hash_table_rows  = rows;
-    out->hash_table_bytes = table_bytes;
-    out->hash_shift       = bulatlz_pass1_hash_shift(N, W, hash_bits);
-    out->content_checksum = (raw->content_checksum != 0u);
+    out->min_match_len       = N;
+    out->pass1_min_match_len = pass1_N;
+    out->max_match_len       = max_len;
+    out->chain_len           = W;
+    out->fast_match_len      = M;
+    out->parser_k            = K;
+    out->pass1_prefetch      = (pass1_N == 4u)
+                                   ? 2u
+                                   : ((W == 32u) ? BULATLZ_PASS1_W32_PREFETCH_DIST : BULATLZ_PASS1_PREFETCH_DIST);
+    out->hash_table_rows     = rows;
+    out->hash_table_bytes    = table_bytes;
+    out->hash_shift          = bulatlz_pass1_hash_shift(pass1_N, W, hash_bits);
+    out->content_checksum    = (raw->content_checksum != 0u);
     return BULATLZ_OK;
 }
 
@@ -194,12 +202,12 @@ bulatlz_status bulatlz_pipeline_validate_src_size(bulatlz_mf_workspace*         
                                                   const bulatlz_resolved_params* p,
                                                   uint32_t                       src_offset,
                                                   size_t                         src_size) {
-    const size_t max_end = (p->min_match_len == 4u)
+    const size_t max_end = (p->pass1_min_match_len == 4u)
                                ? BULATLZ_N4_MAX_LOGICAL_END
                                : BULATLZ_MAX_LOGICAL_END;
 
     if ((size_t)src_offset > max_end || src_size > max_end - (size_t)src_offset) {
-        ws->last_error = (p->min_match_len == 4u)
+        ws->last_error = (p->pass1_min_match_len == 4u)
                              ? "N=4 Pass 1 supports input up to 2 GiB"
                              : "input size exceeds 32-bit offset limit";
         return BULATLZ_ERR_SRC_TOO_LARGE;

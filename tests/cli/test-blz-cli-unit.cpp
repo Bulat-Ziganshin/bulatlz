@@ -76,7 +76,7 @@ void test_level_presets() {
         assert(p.chain_len == e.chain);
         assert(p.hash_bits == e.hash_bits);
         assert(blz::cli::hash_table_bytes(p.hash_bits, p.chain_len) == e.table_bytes);
-        assert(p.min_match_len == 5u);
+        assert(p.min_match_len == 3u);
         assert(p.max_match_len == 256u);
         assert(p.block_size == 131072u);
         assert(p.fast_match_len == 32u);
@@ -337,7 +337,7 @@ void test_option_parsing() {
     assert(p.fast_match_len == 64u);
     assert(p.parser_k == 5u);
 
-    // Order independence of hlog vs slog/w
+    // Order independence of hlog vs slog/w (and explicit minMatch=3/4/5 for Zstd)
     assert(parse_vec({"--zstd=hlog=22,slog=4,wlog=21,n=4,x=64,k=4"}, opts, err));
     assert(blz::cli::resolve_params(opts.codec, opts.level, opts.overrides, 10000000u, true, p, err));
     assert(p.dict_size == (2u << 20));
@@ -346,6 +346,13 @@ void test_option_parsing() {
     assert(p.min_match_len == 4u);
     assert(p.fast_match_len == 64u);
     assert(p.parser_k == 4u);
+
+    assert(parse_vec({"--zstd=mml=3"}, opts, err));
+    assert(blz::cli::resolve_params(opts.codec, opts.level, opts.overrides, 100000u, true, p, err));
+    assert(p.min_match_len == 3u);
+    assert(parse_vec({"--zstd=n=5"}, opts, err));
+    assert(blz::cli::resolve_params(opts.codec, opts.level, opts.overrides, 100000u, true, p, err));
+    assert(p.min_match_len == 5u);
 
     // Direct hashBits (hb) and power-of-2 suffix (^)
     assert(parse_vec({"--zstd=wlog=24,hb=15,w=8,b=64KiB"}, opts, err));
@@ -457,7 +464,7 @@ void test_option_parsing() {
         {"-S", "f"}, {"-B16", "f"}, {"--split=15", "f"}, {"-B"},
         {"--long", "f"}, {"--long=27", "f"},
         {"--format=gzip", "f"}, {"--zstd="}, {"--zstd=w=8,"}, {"--zstd=w=12"},
-        {"--zstd=slog=6"}, {"--zstd=mml=3"}, {"--zstd=M=48"}, {"--zstd=k=6"},
+        {"--zstd=slog=6"}, {"--zstd=mml=2"}, {"--zstd=mml=6"}, {"--zstd=M=48"}, {"--zstd=k=6"},
         {"--zstd=unknown=1"}, {"--zstd=d=0b"}, {"--zstd=d=4x"}, {"-o"},
         {"-", "-"}, {"-", "-", "-o", "out.zst"}, {"a.bin", "-", "b.bin", "-"},
         {"-b", "-", "-"}, {"--show-default-cparams", "-", "-"},
@@ -483,7 +490,8 @@ void test_option_parsing() {
 
     // Error cases in resolve_params
     const std::vector<std::vector<std::string>> bad_resolve_cases = {
-        {"--deflate", "--zstd=d=64k"}, {"--zstd=b=256k"},
+        {"--deflate", "--zstd=d=64k"}, {"--deflate", "--blz=mml=3"},
+        {"--zstd=mml=3", "--deflate"}, {"--zstd=b=256k"},
         {"--zstd=w=32,hlog=5"}, {"--zstd=w=32,hb=28"},
         {"--zstd=m=48,M=64"}, {"--zstd=h=64g"},
     };

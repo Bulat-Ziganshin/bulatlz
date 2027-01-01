@@ -316,11 +316,11 @@ void test_cli_parity_with_lz(const fs::path& blz_exe, const fs::path& lz_exe) {
         write_bytes(big_path, make_text_like(4u << 20, 4242u));
 
         assert_same_output("zstd_l8", big_path, {"--no-check", "-8"},
-                           {"-zstd", "-pass4", "-l5", "-d2m", "-h4m", "-w8"});
+                           {"-zstd", "-pass4", "-l3", "-d2m", "-h4m", "-w8"});
         assert_same_output("zstd_l11", big_path, {"--no-check", "-11"},
-                           {"-zstd", "-pass4", "-l5", "-d4m", "-h16m", "-w16"});
+                           {"-zstd", "-pass4", "-l3", "-d4m", "-h16m", "-w16"});
         assert_same_output("zstd_l15", big_path, {"--no-check", "-15"},
-                           {"-zstd", "-pass4", "-l5", "-d4m", "-h64m", "-w32"});
+                           {"-zstd", "-pass4", "-l3", "-d4m", "-h64m", "-w32"});
     }
 
     // 2. 200 KiB payload: verifies unmodified DEFLATE levels (-8, -11, -15) and custom overrides
@@ -339,6 +339,10 @@ void test_cli_parity_with_lz(const fs::path& blz_exe, const fs::path& lz_exe) {
             "zstd_custom", med_path,
             {"--no-check", "--zstd=d=256k,h=1m,w=16,mml=4,M=64,K=4,b=64k"},
             {"-zstd", "-pass4", "-d256k", "-h1m", "-w16", "-l4", "-x64", "-k4", "-b64k"});
+        assert_same_output(
+            "zstd_custom_n5", med_path,
+            {"--no-check", "--zstd=d=256k,h=1m,w=16,mml=5,M=64,K=4,b=64k"},
+            {"-zstd", "-pass4", "-d256k", "-h1m", "-w16", "-l5", "-x64", "-k4", "-b64k"});
         assert_same_output(
             "deflate_custom", med_path,
             {"--deflate", "--blz=d=32k,h=256k,w=16,mml=5,M=64,K=5,b=32k"},

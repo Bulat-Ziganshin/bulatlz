@@ -311,7 +311,7 @@ inline bool parse_param_list(const std::string& list,
                 ov.chain_len = static_cast<uint32_t>(v);
             } else if (klow == "minmatch" || klow == "mml" || klow == "n") {
                 uint64_t v = 0u;
-                if (!parse_u64_strict(val, "minMatch", v, err, 4u, 5u)) {
+                if (!parse_u64_strict(val, "minMatch", v, err, 3u, 5u)) {
                     return false;
                 }
                 ov.has_min_match = true;
@@ -1022,7 +1022,7 @@ inline void print_full_help(const char* prog) {
         "  hashBits=N, hb=N        Direct log2 of hash-table rows (1..29/28/27 for W=8/16/32)\n"
         "  searchLog=N, slog=N     Log2 of chain width W (3..5 -> W=8, 16, 32)\n"
         "  chain=W, w=W            Hash-table row width W (8, 16, or 32)\n"
-        "  minMatch=N, mml=N, n=N  Minimum match length N (4 or 5)\n"
+        "  minMatch=N, mml=N, n=N  Minimum match length N (3, 4, or 5 for Zstd; 4 or 5 for DEFLATE)\n"
         "  maxMatch=N, m=N         Maximum match length (>= max(N, M))\n"
         "  blockSize=S, block=S, b=S  Parser/codec block size (Zstd <= 128 KiB)\n"
         "  fastMatch=M, x=M, M=M   Pass 2 SIMD compare width (32 or 64)\n"
@@ -1034,7 +1034,7 @@ inline void print_full_help(const char* prog) {
         "  BLZ_NBTHREADS           Default worker thread count when -T/--threads/--single-thread is omitted\n\n"
         "Byte-size suffixes (case-insensitive): b, k/Ki/KB/KiB, m/Mi/MB/MiB, g/Gi/GB/GiB, ^ (2^N).\n"
         "Bare numbers in dict/hash/block/overlap/jobSize mean bytes.\n\n"
-        "Built-in Zstandard levels (N=5, block=128 KiB; auto-downsized for small files):\n"
+        "Built-in Zstandard levels (N=3, block=128 KiB; auto-downsized for small files):\n"
         "  -8   dict=2 MiB   hash= 4 MiB   W= 8   (hlog=19, hash_bits=16)\n"
         "  -9   dict=4 MiB   hash= 8 MiB   W= 8   (hlog=20, hash_bits=17)\n"
         "  -10  dict=4 MiB   hash=16 MiB   W= 8   (hlog=21, hash_bits=18)\n"

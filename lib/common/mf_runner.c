@@ -196,7 +196,7 @@ static void pass1_insert_tail_c(bulatlz_mf_workspace*          ws,
                                 uint32_t                       cur,
                                 uint32_t                       end) {
     uint8_t* const table = bulatlz_aligned_buf_u8(&ws->hashtable);
-    const uint32_t N     = p->min_match_len;
+    const uint32_t N     = p->pass1_min_match_len;
     const uint32_t W     = p->chain_len;
     const uint32_t shift = p->hash_shift;
     uint32_t       pos;
@@ -219,7 +219,7 @@ static void pass1_run_insert(bulatlz_mf_workspace*          ws,
                              uintptr_t                      src_virt_base,
                              uint32_t                       cur,
                              uint32_t                       end) {
-    const bulatlz_pass1_kernel_fn p1_ins = pass1_select_insert_kernel(p->min_match_len, p->chain_len);
+    const bulatlz_pass1_kernel_fn p1_ins = pass1_select_insert_kernel(p->pass1_min_match_len, p->chain_len);
     bulatlz_pass1_ctx             c1;
     if (cur >= end) {
         return;
@@ -248,7 +248,7 @@ static void pass1_run_insert_safe(bulatlz_mf_workspace*          ws,
     if (cur >= end) {
         return;
     }
-    bulk_end = pass1_calc_asm_end(logical_end, genuine_end, eff_overrun, p->min_match_len, p->chain_len);
+    bulk_end = pass1_calc_asm_end(logical_end, genuine_end, eff_overrun, p->pass1_min_match_len, p->chain_len);
     if (bulk_end > end) {
         bulk_end = end;
     }
@@ -273,7 +273,7 @@ static size_t pass1_tail_c(bulatlz_mf_workspace*          ws,
     uint8_t* const  table    = bulatlz_aligned_buf_u8(&ws->hashtable);
     uint32_t* const cm       = bulatlz_aligned_buf_u32(&ws->candidates);
     uint32_t* const cc       = cm + BULATLZ_CAND_STRIDE_U32;
-    const uint32_t  N        = p->min_match_len;
+    const uint32_t  N        = p->pass1_min_match_len;
     const uint32_t  W        = p->chain_len;
     const uint32_t  shift    = p->hash_shift;
     const uint32_t  dictsize = p->dict_size;
@@ -388,7 +388,7 @@ bulatlz_status bulatlz_pipeline_prepare_chunk(bulatlz_mf_workspace* ws,
                                               bulatlz_chunk_plan*   out) {
     const bulatlz_stream_state* const    s           = &ws->stream;
     const bulatlz_resolved_params* const p           = &s->params;
-    const uint32_t                       N           = p->min_match_len;
+    const uint32_t                       N           = p->pass1_min_match_len;
     const uint32_t                       eff_prefix  = (p->dict_size <= 1u)
                                                            ? 0u
                                                            : (uint32_t)mf_min_size(prefix_size, (size_t)p->dict_size);
@@ -533,7 +533,7 @@ void bulatlz_mf_runner_init(bulatlz_mf_runner*             r,
                             size_t                         src_size,
                             size_t                         src_overrun,
                             bool                           is_final) {
-    const uint32_t       N           = p->min_match_len;
+    const uint32_t       N           = p->pass1_min_match_len;
     const uint32_t       M           = p->fast_match_len;
     const uint32_t       src_offset  = plan->src_offset;
     const uint32_t       logical_end = src_offset + (uint32_t)src_size;
@@ -650,14 +650,14 @@ bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
             c2.ncand         = (uint32_t)n;
             c2.end           = r->logical_end;
             c2.max_match_len = p->max_match_len;
-            c2.min_match_len = p->min_match_len;
+            c2.min_match_len = p->pass1_min_match_len;
 
             nout = r->p2(&c2);
         } else {
             const uint32_t* const cc = cm + BULATLZ_CAND_STRIDE_U32;
             nout                     = pass2_tail_c(r->real_buf, r->buf_logical_start, r->logical_end,
                                                     cm, cc, n, out_cur, out_match, out_len,
-                                                    p->min_match_len, p->max_match_len);
+                                                    p->pass1_min_match_len, p->max_match_len);
         }
 
         stats->matches += nout;

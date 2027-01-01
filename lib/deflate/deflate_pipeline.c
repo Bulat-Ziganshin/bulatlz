@@ -30,7 +30,8 @@ static const bulatlz_codec_spec k_deflate_spec = {
     "DEFLATE output buffer overflow",
     false,                           /* supports_content_checksum */
     true,                            /* flush_emits_bytes */
-    false                            /* supports_raw_blocks */
+    false,                           /* supports_raw_blocks */
+    false                            /* supports_min_match_3 */
 };
 
 static const bulatlz_level_preset k_deflate_level_presets[BULATLZ_NUM_LEVELS] = {

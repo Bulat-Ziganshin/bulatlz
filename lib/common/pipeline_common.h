@@ -53,6 +53,7 @@ typedef struct bulatlz_codec_spec {
     bool        supports_content_checksum;
     bool        flush_emits_bytes;
     bool        supports_raw_blocks;
+    bool        supports_min_match_3;
 } bulatlz_codec_spec;
 
 /* Validated and resolved pipeline parameters shared across all codecs. */
@@ -62,6 +63,7 @@ typedef struct bulatlz_resolved_params {
     uint32_t hash_bits;
     uint32_t block_size;
     uint32_t min_match_len;
+    uint32_t pass1_min_match_len;
     uint32_t max_match_len;
     uint32_t chain_len;
     uint32_t fast_match_len;

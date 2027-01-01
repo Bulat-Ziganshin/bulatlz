@@ -5,12 +5,12 @@
 // and external multi-threaded single-stream / single-frame assembly tests
 // (strictly isolated to include/).
 // Test index:
-//   - test_single_thread_streaming       : DEFLATE & Zstd sliding-buffer streaming across all 6 (N, W),
+//   - test_single_thread_streaming       : DEFLATE & Zstd sliding-buffer streaming across all valid (N, W),
 //                                          1-chunk bit-exact parity, tiny/non-block chunks (incl. ov==0 chain & parity),
 //                                          stdin 0-byte FINISH, empty stream, known vs UNKNOWN size, checksum, dict_size=1 & <M
 //   - test_forced_aging_and_prefix_shifts: mid-stream shrunk prefix (AVX2 aging W=8/16/32), zero prefix,
 //                                          restored larger prefix, and post-aging match retention proof
-//   - test_oneshot_external_prefix       : begin(DEFAULT) + 1x chunk(prefix, src, FINISH) across all 6 (N,W),
+//   - test_oneshot_external_prefix       : begin(DEFAULT) + 1x chunk(prefix, src, FINISH) across all valid (N, W),
 //                                          overlong trimming, boundary sizes (ZSTD_DCtx_refPrefix / inflateSetDictionary)
 //   - test_external_mt_assembly          : parallel std::thread workers assembling single Zstd frame
 //                                          (RAW_BLOCKS + zstd_write_frame_header + Xxh64, checksum 0/1,
@@ -133,14 +133,17 @@ void test_single_thread_streaming() {
     assert(comp.valid());
 
     const bulatlz_codec codecs[2] = {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD};
-    const uint32_t      ns[2]     = {4u, 5u};
+    const uint32_t      ns[3]     = {3u, 4u, 5u};
     const uint32_t      ws[3]     = {8u, 16u, 32u};
 
-    // 1. Both codecs x all 6 (N, W) pairs: 1-chunk bit-exact equivalence + multi-chunk sliding-buffer parity
+    // 1. Both codecs x all valid (N, W) pairs: 1-chunk bit-exact equivalence + multi-chunk sliding-buffer parity
     {
         const std::vector<uint8_t> payload = make_text_like(48u * 1024u, 0xA1B2C3D4ULL);
         for (size_t ci = 0u; ci < 2u; ++ci) {
-            for (size_t ni = 0u; ni < 2u; ++ni) {
+            for (size_t ni = 0u; ni < 3u; ++ni) {
+                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
+                    continue;
+                }
                 for (size_t wi = 0u; wi < 3u; ++wi) {
                     bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                     p.min_match_len   = ns[ni];
@@ -259,7 +262,10 @@ void test_single_thread_streaming() {
             1u, 2u, 3u, 5u, 6u, 7u, 100u, 1u, 4u, 2u, 7u, 64u, 3u, 5u, 6u, 7u, 32u, 71u, 1u, 2u, 1730u
         };
         for (size_t ci = 0u; ci < 2u; ++ci) {
-            for (size_t ni = 0u; ni < 2u; ++ni) {
+            for (size_t ni = 0u; ni < 3u; ++ni) {
+                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
+                    continue;
+                }
                 for (size_t wi = 0u; wi < 3u; ++wi) {
                     bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                     p.min_match_len   = ns[ni];
@@ -392,10 +398,10 @@ void test_oneshot_external_prefix() {
     assert(comp.valid());
 
     const bulatlz_codec codecs[2] = {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD};
-    const uint32_t      ns[2]     = {4u, 5u};
+    const uint32_t      ns[3]     = {3u, 4u, 5u};
     const uint32_t      ws[3]     = {8u, 16u, 32u};
 
-    // 1. Both codecs x all 6 (N, W): ratio gain + ZSTD_DCtx_refPrefix / inflateSetDictionary round-trip
+    // 1. Both codecs x all valid (N, W): ratio gain + ZSTD_DCtx_refPrefix / inflateSetDictionary round-trip
     {
         const size_t               pref_sz = 16384u;
         const std::vector<uint8_t> pref    = make_random(pref_sz, 0xCAFE1234ULL);
@@ -405,7 +411,10 @@ void test_oneshot_external_prefix() {
         }
 
         for (size_t ci = 0u; ci < 2u; ++ci) {
-            for (size_t ni = 0u; ni < 2u; ++ni) {
+            for (size_t ni = 0u; ni < 3u; ++ni) {
+                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
+                    continue;
+                }
                 for (size_t wi = 0u; wi < 3u; ++wi) {
                     bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                     p.min_match_len   = ns[ni];
