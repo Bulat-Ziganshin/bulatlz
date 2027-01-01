@@ -10,6 +10,9 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
+#  if defined(_M_X64) || defined(_M_IX86)
+#    include <xmmintrin.h>
+#  endif
 #endif
 
 #ifndef BULATLZ_STATIC_ASSERT
@@ -33,6 +36,16 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+static inline void bulatlz_prefetch_t0(const void* ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char*)ptr, _MM_HINT_T0);
+#else
+    (void)ptr;
+#endif
+}
 
 static inline uint64_t bulatlz_next_pow2(uint64_t v) {
     if (v <= 1u) {

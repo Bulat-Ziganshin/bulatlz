@@ -65,7 +65,7 @@ void test_multithreaded_compress() {
     };
 
     const ThreadConfig configs[kThreads] = {
-        {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD,    4u,  8u, 32u, 3u, 48u * 1024u, 0x1001ULL},
+        {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD,    4u,  8u, 32u, 2u, 48u * 1024u, 0x1001ULL},
         {BULATLZ_CODEC_ZSTD,    BULATLZ_CODEC_DEFLATE, 5u, 16u, 64u, 4u, 52u * 1024u, 0x2002ULL},
         {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD,    4u, 32u, 64u, 5u, 56u * 1024u, 0x3003ULL},
         {BULATLZ_CODEC_ZSTD,    BULATLZ_CODEC_DEFLATE, 5u,  8u, 32u, 3u, 60u * 1024u, 0x4004ULL},
@@ -518,7 +518,7 @@ void test_guard_page_overrun_and_dst_bounds() {
     assert(comp.valid());
 
     // 1. Hardware guard-page enforcement for `src + src_size + ov` (ov == 0, partial, and recommended 128 B)
-    //    across all Pass 1 (N in {4,5} x W in {8,16,32}), Pass 2 (M in {32,64}), and Pass 3 (K in {3,4,5}) kernels.
+    //    across all Pass 1 (N in {4,5} x W in {8,16,32}), Pass 2 (M in {32,64}), and Pass 3 (K in {2,3,4,5}) kernels.
     {
         const std::vector<uint8_t> rep_aaa(20000u, static_cast<uint8_t>('A'));
         const std::vector<uint8_t> text = make_text_like(20000u, 9191u);
@@ -558,7 +558,7 @@ void test_guard_page_overrun_and_dst_bounds() {
                                 p.chain_len       = ws[wi];
                                 p.fast_match_len  = ms[mi];
                                 p.max_match_len   = max_lens[mli];
-                                p.parser_k        = 3u + static_cast<uint32_t>((ni + wi + mi + mli) % 3u);
+                                p.parser_k        = 2u + static_cast<uint32_t>((ni + wi + mi + mli) % 4u);
                                 p.block_size      = 16384u;
 
                                 const size_t ov_list[2] = {0u, bulatlz::recommended_input_overrun(p)};

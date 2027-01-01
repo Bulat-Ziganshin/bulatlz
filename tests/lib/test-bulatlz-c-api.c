@@ -78,6 +78,7 @@ int main(void) {
     assert(params.pass == BULATLZ_PASS_ENCODE);
     assert(params.isa == BULATLZ_ISA_AUTO);
     assert(params.min_match_len == 4u);
+    assert(params.parser_k == 3u);
     assert(params.content_checksum == 0u);
     assert(params.ht3_bits == 0u);
     assert(bulatlz_recommended_input_overrun(NULL) == 0u);
@@ -129,7 +130,13 @@ int main(void) {
         assert(lp15.chain_len == 32u);
         assert(lp15.hash_bits == 18u);
         assert(lp15.min_match_len == 3u);
+        assert(lp15.parser_k == 3u);
         assert(lp15.ht3_bits == 14u);
+
+        assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_ZSTD, 8, BULATLZ_CONTENTSIZE_UNKNOWN) == BULATLZ_OK);
+        assert(lp.chain_len == 8u && lp.parser_k == 2u && lp.ht3_bits == 14u);
+        assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_DEFLATE, 8, BULATLZ_CONTENTSIZE_UNKNOWN) == BULATLZ_OK);
+        assert(lp.chain_len == 8u && lp.parser_k == 3u && lp.ht3_bits == 0u);
 
         assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_ZSTD, 15, 0u) == BULATLZ_OK);
         assert(lp.dict_size == 1u && lp.hash_bits == 1u && lp.ht3_bits == 1u);
@@ -270,6 +277,12 @@ int main(void) {
         bad.ht3_bits = 14u; /* DEFLATE rejects non-zero ht3_bits */
         assert(bulatlz_cctx_prepare(cctx, &bad, 0u) == BULATLZ_ERR_INVALID_PARAM);
         assert(strlen(bulatlz_cctx_error_message(cctx)) > 0u);
+        bad          = params;
+        bad.parser_k = 1u; /* K < 2 rejected */
+        assert(bulatlz_cctx_prepare(cctx, &bad, 0u) == BULATLZ_ERR_INVALID_PARAM);
+        assert(strlen(bulatlz_cctx_error_message(cctx)) > 0u);
+        bad.parser_k = 2u; /* K == 2 accepted on DEFLATE */
+        assert(bulatlz_cctx_prepare(cctx, &bad, 0u) == BULATLZ_OK);
         const size_t src_size = 8192u;
         const size_t overrun  = bulatlz_recommended_input_overrun(&params);
         assert(overrun == 128u);
@@ -327,6 +340,7 @@ int main(void) {
         assert(zparams.pass == BULATLZ_PASS_ENCODE);
         assert(zparams.isa == BULATLZ_ISA_AUTO);
         assert(zparams.min_match_len == 3u);
+        assert(zparams.parser_k == 2u);
         assert(zparams.content_checksum == 0u);
         assert(zparams.ht3_bits == 14u);
         const size_t zoverrun = bulatlz_recommended_input_overrun(&zparams);
@@ -342,16 +356,16 @@ int main(void) {
         assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
         assert(info.pass1_prefetch == 64u);
         assert(info.hash_table_bytes == (1u << 20));
-        assert(info.ht3_bits == 14u && info.ht3_table_bytes == 65536u);
+        assert(info.ht3_bits == 14u && info.ht3_table_bytes == 131072u);
 
-        /* Zero-initialized Zstd params resolve to N=3 (Pass 1 N=5, D=64, ht3=64 KiB); N=4/N=5 report ht3=0 */
+        /* Zero-initialized Zstd params resolve to N=3 (Pass 1 N=5, D=64, K=2, ht3=128 KiB); N=4/N=5 report ht3=0 */
         {
             bulatlz_params zzero;
             memset(&zzero, 0, sizeof(zzero));
             zzero.codec = BULATLZ_CODEC_ZSTD;
             assert(bulatlz_cctx_prepare(cctx, &zzero, src_size) == BULATLZ_OK);
             assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
-            assert(info.pass1_prefetch == 64u && info.ht3_bits == 14u && info.ht3_table_bytes == 65536u);
+            assert(info.pass1_prefetch == 64u && info.ht3_bits == 14u && info.ht3_table_bytes == 131072u);
 
             zzero.min_match_len = 4u;
             assert(bulatlz_cctx_prepare(cctx, &zzero, src_size) == BULATLZ_OK);
@@ -386,7 +400,7 @@ int main(void) {
         assert(zout1 == zout2);
         assert(memcmp(zdst1, zdst2, zout1) == 0);
 
-        /* Zstd level 10 with automatic small-input downsizing for 8192 B (ratio 4 -> 32 KiB table, ht3=32 KiB) */
+        /* Zstd level 10 with automatic small-input downsizing for 8192 B (ratio 4 -> 32 KiB table, ht3=64 KiB) */
         {
             bulatlz_params zlvl;
             size_t         zlvl_out = 0u;
@@ -394,12 +408,13 @@ int main(void) {
             assert(zlvl.dict_size == src_size);
             assert(zlvl.chain_len == 8u);
             assert(zlvl.min_match_len == 3u);
+            assert(zlvl.parser_k == 2u);
             assert(zlvl.ht3_bits == 13u);
             assert(bulatlz_cctx_prepare(cctx, &zlvl, src_size) == BULATLZ_OK);
             assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
             assert(info.hash_table_bytes == 32768u);
             assert(info.pass1_prefetch == 64u);
-            assert(info.ht3_bits == 13u && info.ht3_table_bytes == 32768u);
+            assert(info.ht3_bits == 13u && info.ht3_table_bytes == 65536u);
             assert(bulatlz_compress(cctx, &zlvl, src, src_size, zoverrun, zdst1, zcap, &zlvl_out, NULL)
                    == BULATLZ_OK);
             assert(zlvl_out > 0u && zlvl_out < src_size);
@@ -410,7 +425,7 @@ int main(void) {
                    == BULATLZ_OK);
             assert(zlvl_out > 0u && zlvl_out < src_size);
             assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
-            assert(info.ht3_bits == 16u && info.ht3_table_bytes == 262144u);
+            assert(info.ht3_bits == 16u && info.ht3_table_bytes == 524288u);
         }
 
         /* content_checksum validation & Zstd XXH64 checksum via pure C11 API */

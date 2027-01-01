@@ -125,9 +125,9 @@ typedef struct bulatlz_params {
     uint32_t max_match_len;    /* Match-finder max length (N..UINT32_MAX, >= fast_match_len when pass >= 2); 0 = default (258 DEFLATE, 256 Zstd) */
     uint32_t chain_len;        /* Hash-table row width W (8, 16, or 32); 0 = default (8); table bytes = (1ULL << hash_bits) * W * 8 */
     uint32_t fast_match_len;   /* Pass 2 fast compare width M (32 or 64); 0 = default (32) */
-    uint32_t parser_k;         /* Pass 3 inline matches per position K (3, 4, or 5); 0 = default (3) */
+    uint32_t parser_k;         /* Pass 3 inline matches per position K (2, 3, 4, or 5); 0 = auto (2 for Zstd W=8, 3 otherwise) */
     uint32_t content_checksum; /* Zstd only: 1 = emit 32-bit XXH64 frame checksum; 0 = disabled (default) */
-    uint32_t ht3_bits;         /* Zstd only (Pass 3, N=3): log2 3B short-match entries (1..24 -> 8 B..64 MiB); 0 = default (14 = 64 KiB) */
+    uint32_t ht3_bits;         /* Zstd only (Pass 3, N=3): log2 3B short-match entries (1..24 -> 16 B..128 MiB); 0 = default (14 = 128 KiB) */
 } bulatlz_params;
 
 /* Resolved geometry and internal layout of a prepared compression context. */
@@ -138,7 +138,7 @@ typedef struct bulatlz_cctx_info {
     uint32_t pass1_prefetch;   /* Effective Pass 1 prefetch distance (2 for N=4; 64 for W=8/16 or 32 for W=32 when N=3 or N=5) */
     uint32_t batch_cand_cap;   /* Internal per-batch candidate capacity */
     uint32_t ht3_bits;         /* Resolved Zstd Pass 3 short-match table exponent (1..24 when active, 0 otherwise) */
-    uint64_t ht3_table_bytes;  /* Resolved Zstd Pass 3 short-match table size in bytes (4ULL << ht3_bits when active, 0 otherwise) */
+    uint64_t ht3_table_bytes;  /* Resolved Zstd Pass 3 short-match table size in bytes (8ULL << ht3_bits when active, 0 otherwise) */
 } bulatlz_cctx_info;
 
 /* Optional per-call telemetry filled by bulatlz_compress() / bulatlz_compress_chunk() when out_stats != NULL. */

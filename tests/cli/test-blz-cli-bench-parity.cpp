@@ -111,7 +111,7 @@ void test_cli_benchmark(const fs::path& blz_exe) {
         assert(r_compat.stdout_text().find(" 8#") != std::string::npos);
         assert(r_compat.stdout_text().find("11#") != std::string::npos);
         assert(r_compat.stderr_text.find("dict=") != std::string::npos);
-        assert(r_compat.stderr_text.find("ht3=64 KiB") != std::string::npos);
+        assert(r_compat.stderr_text.find("ht3=128 KiB") != std::string::npos);
         assert(r_compat.stderr_text.find("no-check") != std::string::npos);
 
         const CmdResult r_ht3_v = run_blz(
@@ -362,20 +362,25 @@ void test_cli_parity_with_lz(const fs::path& blz_exe, const fs::path& lz_exe) {
             "deflate_custom", med_path,
             {"--deflate", "--blz=d=32k,h=256k,w=16,mml=5,M=64,K=5,b=32k"},
             {"-deflate", "-pass4", "-d32k", "-h256k", "-w16", "-l5", "-x64", "-k5", "-b32k"});
+        assert_same_output(
+            "deflate_k2", med_path,
+            {"--deflate", "--blz=d=32k,h=128k,w=8,K=2"},
+            {"-deflate", "-pass4", "-d32k", "-h128k", "-w8", "-k2"});
+        assert(read_bytes(tmp_dir / "deflate_k2_blz.out") == read_bytes(tmp_dir / "deflate_l8_blz.out"));
 
-        // Explicit ht3 parity (256 KiB vs 8 B) & non-trivial output difference proving ht3_bits reaches ASM
+        // Explicit ht3 parity (256 KiB vs 16 B) & K=2/K=3 parity + non-trivial output difference proving ht3_bits reaches ASM
         assert_same_output(
             "zstd_ht3_256k", med_path,
-            {"--no-check", "--zstd=d=256k,h=1m,w=16,mml=3,ht3=256k"},
-            {"-zstd", "-pass4", "-d256k", "-h1m", "-w16", "-l3", "-ht3", "256k"});
+            {"--no-check", "--zstd=d=256k,h=1m,w=16,mml=3,ht3=256k,parserK=2"},
+            {"-zstd", "-pass4", "-d256k", "-h1m", "-w16", "-l3", "-ht3", "256k", "-k2"});
         assert_same_output(
-            "zstd_ht3_8b", med_path,
+            "zstd_ht3_16b", med_path,
             {"--no-check", "--zstd=d=256k,h=1m,w=16,mml=3,ht3Log=1"},
-            {"-zstd", "-pass4", "-d256k", "-h1m", "-w16", "-l3", "-ht3", "8b"});
-        assert(read_bytes(tmp_dir / "zstd_ht3_8b_blz.out") != read_bytes(tmp_dir / "zstd_ht3_256k_blz.out"));
+            {"-zstd", "-pass4", "-d256k", "-h1m", "-w16", "-l3", "-ht3", "16b"});
+        assert(read_bytes(tmp_dir / "zstd_ht3_16b_blz.out") != read_bytes(tmp_dir / "zstd_ht3_256k_blz.out"));
     }
 
-    // 3. 4 KiB small-file downsizing parity (blz auto ht3=16 KiB vs lz default 64 KiB) & lz Config telemetry
+    // 3. 4 KiB small-file downsizing parity (blz auto ht3=32 KiB vs lz default 128 KiB) & lz Config telemetry
     {
         const fs::path small_path = tmp_dir / "parity_4k.txt";
         write_bytes(small_path, make_text_like(4096u, 5151u));
@@ -383,21 +388,35 @@ void test_cli_parity_with_lz(const fs::path& blz_exe, const fs::path& lz_exe) {
         assert_same_output(
             "zstd_small_auto", small_path,
             {"--no-check", "-8"},
-            {"-zstd", "-pass4", "-l3", "-d4k", "-h8k", "-w8", "-ht3", "16k"});
+            {"-zstd", "-pass4", "-l3", "-d4k", "-h8k", "-w8", "-ht3", "32k"});
         assert_same_output(
-            "zstd_small_64k", small_path,
-            {"--no-check", "-8", "--zstd=ht3=64k"},
+            "zstd_small_128k", small_path,
+            {"--no-check", "-8", "--zstd=ht3=128k"},
             {"-zstd", "-pass4", "-l3", "-d4k", "-h8k", "-w8"});
 
         const CmdResult lz_p4_256k = run_blz(
             lz_exe, tmp_dir, {"-zstd", "-pass4", "-l3", "-d4k", "-h8k", "-w8", "-ht3", "256k", small_path.string()});
         assert(lz_p4_256k.exit_code == 0
-               && lz_p4_256k.stdout_text().find(", ht3_bits=16 (ht3=256 KiB)") != std::string::npos);
+               && lz_p4_256k.stdout_text().find("K=2,") != std::string::npos
+               && lz_p4_256k.stdout_text().find(", ht3_bits=15 (ht3=256 KiB)") != std::string::npos);
 
         const CmdResult lz_p3_def = run_blz(
             lz_exe, tmp_dir, {"-zstd", "-pass3", "-l3", "-d4k", "-h8k", "-w8", small_path.string()});
         assert(lz_p3_def.exit_code == 0
-               && lz_p3_def.stdout_text().find(", ht3_bits=14 (ht3=64 KiB)") != std::string::npos);
+               && lz_p3_def.stdout_text().find("K=2,") != std::string::npos
+               && lz_p3_def.stdout_text().find(", ht3_bits=14 (ht3=128 KiB)") != std::string::npos);
+
+        const CmdResult lz_p3_w16 = run_blz(
+            lz_exe, tmp_dir, {"-zstd", "-pass3", "-l3", "-d4k", "-h8k", "-w16", small_path.string()});
+        assert(lz_p3_w16.exit_code == 0 && lz_p3_w16.stdout_text().find("K=3,") != std::string::npos);
+
+        const CmdResult lz_def_w8 = run_blz(
+            lz_exe, tmp_dir, {"-deflate", "-pass3", "-d4k", "-h8k", "-w8", small_path.string()});
+        assert(lz_def_w8.exit_code == 0 && lz_def_w8.stdout_text().find("K=3,") != std::string::npos);
+
+        const CmdResult lz_def_k2 = run_blz(
+            lz_exe, tmp_dir, {"-deflate", "-pass3", "-d4k", "-h8k", "-w8", "-k2", small_path.string()});
+        assert(lz_def_k2.exit_code == 0 && lz_def_k2.stdout_text().find("K=2,") != std::string::npos);
 
         const std::vector<std::vector<std::string>> no_ht3_runs = {
             {"-zstd", "-pass1", "-l3", "-d4k", "-h8k", "-w8", small_path.string()},

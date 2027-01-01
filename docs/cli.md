@@ -39,7 +39,7 @@ blz [OPTIONS...] [INPUT... | -] [-o OUTPUT]
 
 blz supports compression levels -8 through -15; passing a level outside this range (such as -3 or -19) exits with an error.
 
-### Zstandard (default: N=3, ht3=64 KiB, max_match_len=256, block_size=128 KiB, M=32, K=3)
+### Zstandard (default: N=3, ht3=128 KiB, max_match_len=256, block_size=128 KiB, M=32, K=2 for W=8 / K=3 for W≥16)
 
 Each level uses the smallest chain width W (8, 16, or 32) that beats libzstd 1.6.0 compression ratio on enwik8 at equal dictionary size and equal-or-smaller match-finder table memory:
 
@@ -68,11 +68,11 @@ Each level uses the smallest chain width W (8, 16, or 32) that beats libzstd 1.6
 
 When compressing a file smaller than the level's default dict_size, **blz** automatically shrinks any **non-overridden** dict_size, hash-table budget, and (for Zstd) 3-byte short-match table (ht3) to avoid allocating and zeroing large tables for tiny inputs:
 
-* `dict_size` is clamped to `max(1, input_size)`.
+* dict_size is clamped to `max(1, input_size)`.
 * Hash table size is scaled down proportionally (`min(preset_hash, next_pow2(max(input_size, 1024)) * (preset_hash / preset_dict))`, or minimal `hash_bits = 1` for empty files).
-* For Zstd, ht3 scales down to `min(64 KiB, 4 * next_pow2(max(input_size, 1024)))` (4–32 KiB for 1–8,192 B, or 8 B for empty files).
-* For any file >= `preset_dict` (>= 4 MiB for Zstd -9..-15, >= 2 MiB for -8, >= 32 KiB for DEFLATE), the full level preset is used unchanged.
-* Explicit user overrides (`dict/wlog, hash/hlog/hb, ht3/ht3Log/ht3Bits`) are **never** downsized.
+* For Zstd, ht3 scales down to `min(128 KiB, 8 * next_pow2(max(input_size, 1024)))` (8–64 KiB for 1–8,192 B, or 16 B for empty files).
+* For any file >= preset_dict (>= 4 MiB for Zstd -9..-15, >= 2 MiB for -8, >= 32 KiB for DEFLATE), the full level preset is used unchanged.
+* Explicit user overrides (dict/wlog, hash/hlog/hb, ht3/ht3Log/ht3Bits) are **never** downsized.
 
 ---
 
@@ -131,15 +131,15 @@ Parameters are passed as a comma-separated list of `key=value` pairs. Options ma
 | hashLog, hlog | hash_bits = N - log2(W) | Log2 of total hash-table **slots** (table_bytes = 8 × 2^N); valid log2(W)+1..32 (up to 32 GiB). |
 | hash, h | hash_bits from bytes | Hash-table budget in bytes (rounded up to power-of-2 rows, <= 32 GiB). |
 | hashBits, hb | hash_bits directly | Log2 of hash-table **rows**: 1..29 (W=8), 1..28 (W=16), 1..27 (W=32). |
-| ht3 | ht3_bits from bytes | Zstd 3-byte short-match table budget in bytes (rounded up to power-of-2 entries, min 8 B, <= 64 MiB; active at N=3, rejected with --deflate). |
-| ht3Log, ht3Bits | ht3_bits directly | Log2 of Zstd 3-byte short-match table entries: 1..24 (4 × 2^N bytes, default 14 = 64 KiB; last of ht3 / ht3Log / ht3Bits wins; rejected with --deflate). |
+| ht3 | ht3_bits from bytes | Zstd 3-byte short-match table budget in bytes (rounded up to power-of-2 entries, min 16 B, <= 128 MiB; active at N=3, rejected with --deflate). |
+| ht3Log, ht3Bits | ht3_bits directly | Log2 of Zstd 3-byte short-match table entries: 1..24 (8 × 2^N bytes, default 14 = 128 KiB; last of ht3 / ht3Log / ht3Bits wins; rejected with --deflate). |
 | searchLog, slog | chain_len = 1u << N | Log2 of row width W: 3 (W=8), 4 (W=16), or 5 (W=32). |
 | chain, w | chain_len (W) | Hash-table row width: 8, 16, or 32. |
-| minMatch, mml, n | min_match_len (N) | Minimum match length: 3 (default), 4, or 5 for Zstd; 4 (default) or 5 for DEFLATE. For Zstd, 3 enables 3–8-byte short-match lookup in the parser, while 4 and 5 skip it for faster parsing (see [library.md](library.md#parameter-tuning-guide)). |
+| minMatch, mml, n | min_match_len (N) | Minimum match length: 3 (default), 4, or 5 for Zstd; 4 (default) or 5 for DEFLATE. For Zstd, 3 enables 3–4-byte short-match lookup in the parser, while 4 and 5 skip it for faster parsing (see [library.md](library.md#parameter-tuning-guide)). |
 | maxMatch, m | max_match_len | Maximum match length (>= max(N, M)). |
 | blockSize, block, b | block_size | Parser/codec block size in bytes (1..131072 Zstd; 1..(1<<22)-2 DEFLATE). |
 | fastMatch, x, M | fast_match_len (M) | Pass 2 SIMD compare width: 32 or 64 (M is case-sensitive to avoid collision with m). |
-| parserK, k, K | parser_k (K) | Pass 3 inline matches per position: 3, 4, or 5. |
+| parserK, k, K | parser_k (K) | Pass 3 inline matches per position: 2, 3, 4, or 5 (default: 2 for Zstd W=8, 3 otherwise). |
 | overlapLog, ovlog | MT overlap | Inter-job overlap log: 0 = automatic 100% of dict_size (default), 1 = 0 bytes, 2..9 = `dict_size >> (9 - N)`. |
 | overlap | MT overlap | Inter-job overlap in bytes (clamped to dict_size; last of overlapLog / overlap wins). |
 | jobSize, job | MT job size | MT job size in bytes (0 = automatic; last of jobSize / --jobsize wins). |

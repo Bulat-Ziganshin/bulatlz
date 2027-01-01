@@ -6,12 +6,12 @@
 // (strictly isolated to include/).
 // Test index:
 //   - test_single_thread_streaming       : DEFLATE & Zstd sliding-buffer streaming across all valid (N, W) & ht3_bits {1,10,18},
-//                                          1-chunk bit-exact parity, tiny/non-block chunks (incl. ov==0 chain & parity),
-//                                          stdin 0-byte FINISH, empty stream, known vs UNKNOWN size, checksum, dict_size=1 & <M
-//   - test_forced_aging_and_prefix_shifts: mid-stream shrunk prefix (AVX2 aging W=8/16/32 & Zstd ht3_bits {1,14,18}), zero prefix,
-//                                          restored larger prefix, and post-aging match retention proof
+//                                          1-chunk & block-aligned 8B-ht3 (avail==3 shift) bit-exact parity, tiny/1-byte chunks
+//                                          (incl. ov==0 chain & parity), stdin 0-byte FINISH, empty stream, known vs UNKNOWN size, checksum, dict_size=1 & <M
+//   - test_forced_aging_and_prefix_shifts: mid-stream shrunk prefix (AVX2 aging W=8/16/32 & Zstd ht3_bits {1,14,18} incl. 3/4B-only
+//                                          data4 preservation), zero prefix, restored larger prefix, and post-aging match retention proof
 //   - test_oneshot_external_prefix       : begin(DEFAULT) + 1x chunk(prefix, src, FINISH) across all valid (N, W) & ht3_bits {1,18},
-//                                          overlong trimming, boundary sizes (ZSTD_DCtx_refPrefix / inflateSetDictionary)
+//                                          overlong trimming, 8*ht3_entries warmup cap & >32 prefetch ring, boundary sizes (ZSTD_DCtx_refPrefix / inflateSetDictionary)
 //   - test_external_mt_assembly          : parallel std::thread workers assembling single Zstd frame
 //                                          (RAW_BLOCKS + zstd_write_frame_header + Xxh64, checksum 0/1,
 //                                          known/UNKNOWN size, ratio > independent frames, cross-codec
@@ -328,6 +328,76 @@ void test_single_thread_streaming() {
             }
         }
     }
+
+    // 5. Zstd N=3 8B ht3 streaming bit-exactness across avail==3 boundary (BULATLZ_TABLE_SHIFT)
+    //    and 1-byte chunk chain: single-shot == block-aligned multi-chunk (ov==0 & ov==128).
+    {
+        // Craft a 4-block payload (4 x 512 B) with 4-byte repeats straddling every block boundary
+        // at pos = block_end - 3 (exact avail==3 lookup-only boundary on chunk k, warmed up with
+        // genuine 4th byte on chunk k+1 via BULATLZ_TABLE_SHIFT) and repeated early in chunk k+1.
+        const size_t         kBlk = 512u;
+        std::vector<uint8_t> pay  = make_text_like(kBlk * 4u, 0x77AACC11ULL);
+        for (size_t b = 0u; b < 3u; ++b) {
+            const size_t bnd = (b + 1u) * kBlk;
+            const uint8_t s4[4] = {
+                static_cast<uint8_t>(0xD0u + b), static_cast<uint8_t>(0xE1u + b),
+                static_cast<uint8_t>(0xF2u + b), static_cast<uint8_t>(0x93u + b)
+            };
+            std::memcpy(pay.data() + (bnd - 3u), s4, 4u); // straddles chunk boundary (3 B in chunk b, 1 B in chunk b+1)
+            std::memcpy(pay.data() + (bnd + 16u), s4, 4u); // 4-byte repeat inside chunk b+1
+            std::memcpy(pay.data() + (bnd - 32u), s4, 3u); // 3-byte repeat matched at avail==3 inside chunk b
+        }
+
+        for (uint32_t hb3 : {4u, 14u}) {
+            bulatlz::Params p = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+            p.dict_size       = 4096u;
+            p.block_size      = static_cast<uint32_t>(kBlk);
+            p.hash_bits       = 8u;
+            p.ht3_bits        = hb3;
+
+            std::vector<uint8_t> ref(bulatlz::compress_bound(p, pay.size()));
+            size_t               ref_sz = 0u;
+            assert(comp.compress(p, pay.data(), pay.size(), ref.data(), ref.size(), ref_sz) == BULATLZ_OK);
+            ref.resize(ref_sz);
+
+            // Block-aligned 4 x 512 B chunks (ov==128 and ov==0) must be 100% bit-exact with single-shot!
+            const std::vector<uint8_t> s_pad = run_sliding_stream(
+                comp, p, pay, {kBlk, kBlk, kBlk, kBlk}, pay.size(), false, false);
+            assert(s_pad == ref);
+
+            std::vector<uint8_t> out_buf(bulatlz::compress_bound(p, kBlk));
+            std::vector<uint8_t> s_ov0;
+            assert(comp.compress_begin(p, pay.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+            for (size_t b = 0u; b < 4u; ++b) {
+                const size_t         pfx = b * kBlk;
+                std::vector<uint8_t> exact(pay.begin(), pay.begin() + static_cast<ptrdiff_t>(pfx + kBlk));
+                size_t               osz = 0u;
+                assert(comp.compress_chunk(exact.data(), pfx, kBlk, out_buf.data(), out_buf.size(), osz,
+                                           (b == 3u) ? BULATLZ_END_FINISH : BULATLZ_END_CONTINUE) == BULATLZ_OK);
+                s_ov0.insert(s_ov0.end(), out_buf.begin(), out_buf.begin() + static_cast<ptrdiff_t>(osz));
+            }
+            assert(s_ov0 == ref);
+            verify_decoded_stream(BULATLZ_CODEC_ZSTD, s_ov0.data(), s_ov0.size(), nullptr, 0u, pay, true);
+
+            // 1-byte chunk chain crossing every avail==3 position (ov==0 == ov==128)
+            const std::vector<uint8_t> short_pay(pay.begin(), pay.begin() + 48);
+            const std::vector<size_t>  ones(short_pay.size(), 1u);
+            const std::vector<uint8_t> s1_pad = run_sliding_stream(
+                comp, p, short_pay, ones, short_pay.size(), false, false);
+            std::vector<uint8_t> s1_ov0;
+            assert(comp.compress_begin(p, short_pay.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+            for (size_t i = 0u; i < short_pay.size(); ++i) {
+                std::vector<uint8_t> exact(short_pay.begin(), short_pay.begin() + static_cast<ptrdiff_t>(i + 1u));
+                size_t               osz = 0u;
+                assert(comp.compress_chunk(exact.data(), i, 1u, out_buf.data(), out_buf.size(), osz,
+                                           (i + 1u == short_pay.size()) ? BULATLZ_END_FINISH : BULATLZ_END_CONTINUE)
+                       == BULATLZ_OK);
+                s1_ov0.insert(s1_ov0.end(), out_buf.begin(), out_buf.begin() + static_cast<ptrdiff_t>(osz));
+            }
+            assert(s1_ov0 == s1_pad);
+            verify_decoded_stream(BULATLZ_CODEC_ZSTD, s1_ov0.data(), s1_ov0.size(), nullptr, 0u, short_pay, true);
+        }
+    }
 }
 
 void test_forced_aging_and_prefix_shifts() {
@@ -417,6 +487,43 @@ void test_forced_aging_and_prefix_shifts() {
 
             verify_decoded_stream(codecs[ci], stream.data(), stream.size(), nullptr, 0u, full, true);
         }
+    }
+
+    // Zstd N=3 8B ht3 aging: single 4-byte pattern "QWER" in chunk 1 (kept by shrunk prefix)
+    // matched once in chunk 2 (zero self-matches, zero >=5B repeats -> Pass 1 finds 0 matches),
+    // proving BULATLZ_TABLE_AGE ages pos_p1 while preserving data4 intact!
+    {
+        std::vector<uint8_t> p3(1536u, static_cast<uint8_t>(0x80u));
+        // Place "QWER" near the end of chunk 1 (inside trailing 512 B kept by shrunk prefix)
+        p3[1524u] = 'Q'; p3[1525u] = 'W'; p3[1526u] = 'E'; p3[1527u] = 'R';
+        // Chunk 2 (16 B): single "QWER" surrounded by unique non-0x80 bytes (zero >=5B repeats, zero self-repeats)
+        const uint8_t c2_bytes[16] = {
+            0x01u, 0x02u, 0x03u, 0x04u, 'Q', 'W', 'E', 'R',
+            0x05u, 0x06u, 0x07u, 0x08u, 0x09u, 0x0Au, 0x0Bu, 0x0Cu
+        };
+        p3.insert(p3.end(), c2_bytes, c2_bytes + sizeof(c2_bytes));
+
+        bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+        zp.dict_size       = 2048u;
+        zp.block_size      = 512u;
+        zp.hash_bits       = 8u;
+        zp.ht3_bits        = 12u;
+        std::vector<uint8_t> dst(bulatlz::compress_bound(zp, 1024u));
+        std::vector<uint8_t> stream;
+        size_t               osz = 0u;
+        bulatlz::Stats       st2{};
+
+        assert(comp.compress_begin(zp, p3.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+        assert(comp.compress_chunk(p3.data(), 0u, 1024u, dst.data(), dst.size(), osz, BULATLZ_END_CONTINUE) == BULATLZ_OK);
+        stream.insert(stream.end(), dst.begin(), dst.begin() + static_cast<ptrdiff_t>(osz));
+        assert(comp.compress_chunk(p3.data(), 1024u, 512u, dst.data(), dst.size(), osz, BULATLZ_END_CONTINUE) == BULATLZ_OK);
+        stream.insert(stream.end(), dst.begin(), dst.begin() + static_cast<ptrdiff_t>(osz));
+        // Shrunk prefix = 512 < prev_logical_end (1536) and < dict_size (2048) -> BULATLZ_TABLE_AGE!
+        assert(comp.compress_chunk(p3.data() + 1024u, 512u, sizeof(c2_bytes), dst.data(), dst.size(), osz,
+                                   BULATLZ_END_FINISH, &st2) == BULATLZ_OK);
+        stream.insert(stream.end(), dst.begin(), dst.begin() + static_cast<ptrdiff_t>(osz));
+        assert(st2.matches == 0u && st2.match_tokens == 1u);
+        verify_decoded_stream(BULATLZ_CODEC_ZSTD, stream.data(), stream.size(), nullptr, 0u, p3, true);
     }
 }
 
@@ -530,6 +637,52 @@ void test_oneshot_external_prefix() {
                 verify_decoded_stream(codecs[ci], tdst.data(), tout, tbuf.data(), 4096u, tsrc, true);
             }
         }
+    }
+
+    // 3. Zstd N=3 BULATLZ_TABLE_RESET warmup cap (8 * ht3_entries) and 32-entry prefetch ring boundary
+    {
+        // Single 4-byte pattern "ABCD" in prefix, surrounded by 0x80 (absent from src -> zero accidental matches
+        // and zero Pass 1 N=5 matches). With ht3_bits = 5 (32 entries), warmup cap = 8 * 32 = 256 trailing positions.
+        bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+        zp.dict_size       = 4096u;
+        zp.block_size      = 4096u;
+        zp.hash_bits       = 8u;
+        zp.ht3_bits        = 5u;
+
+        auto run_cap_probe = [&](size_t pref_sz, size_t place_off, bool expect_hit) {
+            std::vector<uint8_t> buf(pref_sz + 16u, static_cast<uint8_t>(0x80u));
+            buf[place_off + 0u] = 'A'; buf[place_off + 1u] = 'B';
+            buf[place_off + 2u] = 'C'; buf[place_off + 3u] = 'D';
+            // Source: 16 bytes with single "ABCD" and unique non-0x80 surrounding bytes (zero self-matches)
+            const uint8_t src_bytes[16] = {
+                0x01u, 0x02u, 0x03u, 0x04u, 'A', 'B', 'C', 'D',
+                0x05u, 0x06u, 0x07u, 0x08u, 0x09u, 0x0Au, 0x0Bu, 0x0Cu
+            };
+            std::memcpy(buf.data() + pref_sz, src_bytes, sizeof(src_bytes));
+            const std::vector<uint8_t> exp(src_bytes, src_bytes + sizeof(src_bytes));
+
+            std::vector<uint8_t> dst(bulatlz::compress_bound(zp, sizeof(src_bytes)));
+            size_t               osz = 0u;
+            bulatlz::Stats       st{};
+            assert(comp.compress_begin(zp, sizeof(src_bytes), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+            assert(comp.compress_chunk(buf.data(), pref_sz, sizeof(src_bytes), dst.data(), dst.size(), osz,
+                                       BULATLZ_END_FINISH, &st) == BULATLZ_OK);
+            assert(st.matches == 0u);
+            if (expect_hit) {
+                assert(st.match_tokens == 1u);
+            } else {
+                assert(st.match_tokens == 0u);
+            }
+            verify_decoded_stream(BULATLZ_CODEC_ZSTD, dst.data(), osz, buf.data(), pref_sz, exp, true);
+        };
+
+        // Early prefix offset 8 (outside trailing 8 * 32 = 256 warmup cap) -> skipped on RESET
+        run_cap_probe(512u, 8u, false);
+        // Trailing prefix offset 512 - 4 = 508 (inside 256-pos warmup cap, via >32 prefetch ring) -> hit!
+        run_cap_probe(512u, 508u, true);
+        // Exact prefetch-ring threshold: 32 (non-ring scalar warmup) vs 33 (first size entering 32-entry ring)
+        run_cap_probe(32u, 28u, true);
+        run_cap_probe(33u, 29u, true);
     }
 }
 

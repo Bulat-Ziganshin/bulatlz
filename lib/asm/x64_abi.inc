@@ -127,6 +127,7 @@ endstruc
 
 ; =============================================================================
 ; lib/asm/avx2/opt-parser-deflate.asm
+;   bulatlz_asm_opt_parser_deflate_k2_avx2
 ;   bulatlz_asm_opt_parser_deflate_k3_avx2
 ;   bulatlz_asm_opt_parser_deflate_k4_avx2
 ;   bulatlz_asm_opt_parser_deflate_k5_avx2
@@ -168,18 +169,22 @@ endstruc
 
 ; =============================================================================
 ; lib/asm/avx2/opt-parser-zstd.asm
+;   bulatlz_asm_opt_parser_zstd_k2_avx2
 ;   bulatlz_asm_opt_parser_zstd_k3_avx2
 ;   bulatlz_asm_opt_parser_zstd_k4_avx2
 ;   bulatlz_asm_opt_parser_zstd_k5_avx2
+;   bulatlz_asm_opt_parser_zstd_s3_k2_avx2
 ;   bulatlz_asm_opt_parser_zstd_s3_k3_avx2
 ;   bulatlz_asm_opt_parser_zstd_s3_k4_avx2
 ;   bulatlz_asm_opt_parser_zstd_s3_k5_avx2
 ; =============================================================================
 
-%define HASH3_K32               0x35A7BD00 ; (506832829 << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32)
-%define OPT_ZSTD_SHORT_MAX_LEN  8
-%define OPT_ZSTD_MAX_LEN        34
-%define OPT_ZSTD_MAX_LL         128
+%define HASH3_K32                    0x35A7BD00 ; (506832829 << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32)
+%define OPT_ZSTD_SHORT_MAX_LEN       4
+%define OPT_ZSTD_SHORT_LEN_PACK_SHL  26         ; (len * 8) << 26 == len << 29 (bits 29..31 of short_dist[])
+%define OPT_ZSTD_S3_PREFETCH_DIST    2
+%define OPT_ZSTD_MAX_LEN             34
+%define OPT_ZSTD_MAX_LL              128
 
 ; Fixed 4-alphabet RFC 8878 price tables + inverted length masks for Zstd optimal parser (3712 bytes).
 struc OptParserZstdPrices
@@ -209,11 +214,11 @@ struc OptParserZstdCtx
     .dp_M_p1:        resd 1    ; +48  (in/out dp_M[pos + 1])
     .dp_L:           resd 1    ; +52  (in/out dp_L[pos], incl. ll_prices[litlen])
     .litlen:         resd 1    ; +56  (in/out literal run length in [0..128])
-    .short_max_dist: resd 1    ; +60  (s3 only: max allowed short-match dist)
+    .short_max_dist: resd 1    ; +60  (s3 only: max allowed short-match dist <= 0x1FFFFFFF)
     .dp:             resd 32   ; +64  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
     .best_flags:     resq 1    ; +192 (out: best_flags[pos_end - pos_start])
-    .ht3:            resq 1    ; +200 (s3 only: (1 << (32 - ht3_shift))-entry uint32_t table storing pos + 1)
-    .short_dist:     resq 1    ; +208 (s3 only: out short_dist[pos_end - pos_start])
+    .ht3:            resq 1    ; +200 (s3 only: (1 << (32 - ht3_shift))-entry 8B table {pos_p1, data4})
+    .short_dist:     resq 1    ; +208 (s3 only: out packed (short_len << 29) | dist)
     .ht3_shift:      resd 1    ; +216 (s3 only: 32 - ht3_bits in [8..31])
     ._pad:           resd 1    ; +220
 endstruc

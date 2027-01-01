@@ -19,6 +19,7 @@ static const bulatlz_codec_spec k_deflate_spec = {
     8u,                              /* default_chain_len */
     32u,                             /* default_fast_match_len */
     3u,                              /* default_parser_k */
+    3u,                              /* default_parser_k_w8 */
     0u,                              /* default_ht3_bits (unused by DEFLATE) */
     128u << 10,                      /* default_hash_budget (128 KiB) */
     false,                           /* hash_budget_scales_with_dict */
@@ -351,11 +352,12 @@ static void deflate_init_parser(bulatlz_mf_workspace*          ws,
     bulatlz_deflate_pipeline* const pipe = (bulatlz_deflate_pipeline*)codec_pipe;
     (void)plan;
 
-    pipe->p3_fn = (p->parser_k == 3u)
-                      ? &bulatlz_asm_opt_parser_deflate_k3_avx2
-                      : ((p->parser_k == 4u)
-                             ? &bulatlz_asm_opt_parser_deflate_k4_avx2
-                             : &bulatlz_asm_opt_parser_deflate_k5_avx2);
+    switch (p->parser_k) {
+        case 2u: pipe->p3_fn = &bulatlz_asm_opt_parser_deflate_k2_avx2; break;
+        case 3u: pipe->p3_fn = &bulatlz_asm_opt_parser_deflate_k3_avx2; break;
+        case 4u: pipe->p3_fn = &bulatlz_asm_opt_parser_deflate_k4_avx2; break;
+        default: pipe->p3_fn = &bulatlz_asm_opt_parser_deflate_k5_avx2; break;
+    }
     memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
     pipe->parser_ctx.src     = (const uint8_t*)runner->src_virt_base;
     pipe->parser_ctx.matches = bulatlz_aligned_buf_u32(&ws->matches);

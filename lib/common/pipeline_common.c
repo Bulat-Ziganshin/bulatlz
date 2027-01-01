@@ -122,9 +122,12 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
         return BULATLZ_ERR_INVALID_PARAM;
     }
 
-    K = (raw->parser_k != 0u) ? raw->parser_k : spec->default_parser_k;
-    if (K != 3u && K != 4u && K != 5u) {
-        ws->last_error = "parser_k (K) must be 3, 4, or 5";
+    {
+        const uint32_t auto_k = (W == 8u) ? spec->default_parser_k_w8 : spec->default_parser_k;
+        K                     = (raw->parser_k != 0u) ? raw->parser_k : auto_k;
+    }
+    if (K != 2u && K != 3u && K != 4u && K != 5u) {
+        ws->last_error = "parser_k (K) must be 2, 3, 4, or 5";
         return BULATLZ_ERR_INVALID_PARAM;
     }
 

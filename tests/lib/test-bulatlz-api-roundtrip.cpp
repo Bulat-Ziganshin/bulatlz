@@ -6,7 +6,7 @@
 //   - test_deflate_roundtrip_and_matrix        : empty, M=32/64 boundary sizes, block=1/16, RLE/random, N*W*M*K matrix
 //   - test_zstd_roundtrip_and_matrix           : empty (9 B frame), short sizes, dict<block, RLE/random, N*W*M*K parity
 //   - test_zstd_content_checksum               : XXH64 checksum frame layout, corruption detection, tight dst_cap
-//   - test_zero_init_defaults_and_level_roundtrip: zero-init resolution, 512 B/8 B empty-level tables, levels 8..15 & ht3 downsizing round-trip
+//   - test_zero_init_defaults_and_level_roundtrip: zero-init resolution, 512 B/16 B empty-level tables, levels 8..15 & ht3 downsizing round-trip
 //   - test_cctx_reuse_and_error_recovery       : DEFLATE & Zstd reuse, mid-stream/tail DST_TOO_SMALL recovery,
 //                                                cross-codec workspace reuse, incremental hashtable & ht3 buffer zeroing/lifecycle
 //   - test_overrun_parity_and_short_matches    : bit-exact parity across src_overrun 0..128/SIZE_MAX and padding fills,
@@ -106,13 +106,14 @@ void test_deflate_roundtrip_and_matrix() {
         }
     }
 
-    // 5. Parameter matrix: N in {4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {3, 4, 5}
+    // 5. Parameter matrix: N in {4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {0(auto), 2, 3, 4, 5} (all K bit-identical)
     {
         std::vector<uint8_t> payload = make_text_like(96u * 1024u, 2026u);
         for (uint32_t N : {4u, 5u}) {
             for (uint32_t W : {8u, 16u, 32u}) {
                 for (uint32_t M : {32u, 64u}) {
-                    for (uint32_t K : {3u, 4u, 5u}) {
+                    std::vector<uint8_t> ref_stream;
+                    for (uint32_t K : {0u, 2u, 3u, 4u, 5u}) {
                         bulatlz::Params p = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
                         p.min_match_len   = N;
                         p.chain_len       = W;
@@ -125,6 +126,12 @@ void test_deflate_roundtrip_and_matrix() {
                         assert(cctx.compress(p, padded.data(), payload.size(), padded.size() - payload.size(),
                                              dst.data(), dst.size(), out_size)
                                == BULATLZ_OK);
+                        if (K == 0u) {
+                            ref_stream.assign(dst.begin(), dst.begin() + static_cast<ptrdiff_t>(out_size));
+                        } else {
+                            assert(out_size == ref_stream.size() &&
+                                   std::memcmp(dst.data(), ref_stream.data(), out_size) == 0);
+                        }
 #ifdef BULATLZ_HAS_ZLIB
                         verify_inflate(dst.data(), out_size, payload);
 #endif
@@ -229,14 +236,14 @@ void test_zstd_roundtrip_and_matrix() {
         }
     }
 
-    // 5. Parameter matrix: N in {3, 4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {3, 4, 5} (K=3..5 bit-identical)
+    // 5. Parameter matrix: N in {3, 4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {0(auto), 2, 3, 4, 5} (all K bit-identical)
     {
         std::vector<uint8_t> payload = make_text_like(96u * 1024u, 2027u);
         for (uint32_t N : {3u, 4u, 5u}) {
             for (uint32_t W : {8u, 16u, 32u}) {
                 for (uint32_t M : {32u, 64u}) {
                     std::vector<uint8_t> ref_frame;
-                    for (uint32_t K : {3u, 4u, 5u}) {
+                    for (uint32_t K : {0u, 2u, 3u, 4u, 5u}) {
                         bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
                         zp.dict_size       = 65536u;
                         zp.min_match_len   = N;
@@ -250,7 +257,7 @@ void test_zstd_roundtrip_and_matrix() {
                         assert(cctx.compress(zp, padded.data(), payload.size(), padded.size() - payload.size(),
                                              dst.data(), dst.size(), out_size)
                                == BULATLZ_OK);
-                        if (K == 3u) {
+                        if (K == 0u) {
                             ref_frame.assign(dst.begin(), dst.begin() + static_cast<ptrdiff_t>(out_size));
                         } else {
                             assert(out_size == ref_frame.size() &&
@@ -340,7 +347,7 @@ void test_zero_init_defaults_and_level_roundtrip() {
         assert(comp.get_info(info) == BULATLZ_OK);
         assert(info.pass1_prefetch == 64u);
         assert(info.hash_table_bytes == (1u << 20));
-        assert(info.ht3_bits == 14u && info.ht3_table_bytes == 65536u);
+        assert(info.ht3_bits == 14u && info.ht3_table_bytes == 131072u);
 
         bulatlz::Params z4m = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
         z4m.dict_size       = 4u << 20;
@@ -348,7 +355,7 @@ void test_zero_init_defaults_and_level_roundtrip() {
         assert(comp.get_info(info) == BULATLZ_OK);
         assert(info.pass1_prefetch == 64u);
         assert(info.hash_table_bytes == (4u << 20));
-        assert(info.ht3_bits == 14u && info.ht3_table_bytes == 65536u);
+        assert(info.ht3_bits == 14u && info.ht3_table_bytes == 131072u);
 
         zzero.chain_len = 32u;
         assert(comp.prepare(zzero, 4096u) == BULATLZ_OK);
@@ -379,7 +386,7 @@ void test_zero_init_defaults_and_level_roundtrip() {
         assert(info.hash_table_bytes == 512u); // 2 rows * 32 * 8
         if (codec == BULATLZ_CODEC_ZSTD) {
             assert(info.pass1_prefetch == 32u);
-            assert(info.ht3_bits == 1u && info.ht3_table_bytes == 8u);
+            assert(info.ht3_bits == 1u && info.ht3_table_bytes == 16u);
 #ifdef BULATLZ_HAS_LIBZSTD_DECODER
             verify_zstd_decompress(dst.data(), out_size, {});
 #endif
@@ -432,7 +439,7 @@ void test_zero_init_defaults_and_level_roundtrip() {
                 assert(info.hash_bits == p.hash_bits);
                 if (codec == BULATLZ_CODEC_ZSTD) {
                     assert(info.pass1_prefetch == ((p.chain_len == 32u) ? 32u : 64u));
-                    assert(info.ht3_bits == p.ht3_bits && info.ht3_table_bytes == (uint64_t{4} << p.ht3_bits));
+                    assert(info.ht3_bits == p.ht3_bits && info.ht3_table_bytes == (uint64_t{8} << p.ht3_bits));
 #ifdef BULATLZ_HAS_LIBZSTD_DECODER
                     verify_zstd_decompress(dst.data(), out_sz, payload);
 #endif
@@ -644,14 +651,14 @@ void test_cctx_reuse_and_error_recovery() {
             assert(sz == ref.size() && std::memcmp(out.data(), ref.data(), sz) == 0);
         };
 
-        // 18 -> 14 -> 18 and 18 -> prepare(14) -> 18 (incremental tail zeroing [64 KiB..1 MiB))
+        // 18 -> 14 -> 18 and 18 -> prepare(14) -> 18 (incremental tail zeroing [128 KiB..2 MiB))
         assert_eq(make_zp(18u), ref18);
         assert_eq(make_zp(14u), ref14);
         assert_eq(make_zp(18u), ref18);
         assert(c.prepare(make_zp(14u), payload.size()) == BULATLZ_OK);
-        assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 14u && inf.ht3_table_bytes == 65536u);
+        assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 14u && inf.ht3_table_bytes == 131072u);
         assert(c.prepare(make_zp(25u), payload.size()) == BULATLZ_ERR_INVALID_PARAM);
-        assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 14u && inf.ht3_table_bytes == 65536u);
+        assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 14u && inf.ht3_table_bytes == 131072u);
         assert_eq(make_zp(18u), ref18);
 
         // prepare(14) -> prepare(18) -> compress(18) on both fresh and dirty contexts
@@ -667,13 +674,13 @@ void test_cctx_reuse_and_error_recovery() {
             assert(sz == ref18.size() && std::memcmp(out.data(), ref18.data(), sz) == 0);
         }
 
-        // ASan overflow trap: dirty 4 KiB (ht3_bits=10) -> empty src_size=0 with ht3_bits=18 -> non-empty ht3_bits=18
+        // ASan overflow trap: dirty 8 KiB (ht3_bits=10) -> empty src_size=0 with ht3_bits=18 -> non-empty ht3_bits=18
         {
             bulatlz::Compressor c3;
             assert(c3.compress(make_zp(10u), padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
             assert(sz == ref10.size() && std::memcmp(out.data(), ref10.data(), sz) == 0);
             assert(c3.compress(make_zp(18u), nullptr, 0u, 0u, out.data(), out.size(), sz) == BULATLZ_OK && sz == 9u);
-            assert(c3.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 18u && inf.ht3_table_bytes == (1ULL << 20));
+            assert(c3.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 18u && inf.ht3_table_bytes == (2ULL << 20));
             assert(c3.compress_begin(make_zp(18u), 0u, BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
             assert(c3.compress_chunk(nullptr, 0u, 0u, 0u, out.data(), out.size(), sz, BULATLZ_END_FINISH) == BULATLZ_OK && sz == 9u);
             assert(c3.compress(make_zp(18u), padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
@@ -693,14 +700,14 @@ void test_cctx_reuse_and_error_recovery() {
         assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 0u && inf.ht3_table_bytes == 0u);
         assert_eq(make_zp(18u), ref18);
 
-        // Max public API ht3_bits=24 (64 MiB) round-trip on 8 KiB slice
+        // Max public API ht3_bits=24 (128 MiB) round-trip on 8 KiB slice
         {
             const std::vector<uint8_t> slice(payload.begin(), payload.begin() + 8192);
             bulatlz::Compressor        c24;
             std::vector<uint8_t>       d24(bulatlz::compress_bound(base, slice.size()));
             size_t                     sz24 = 0u;
             assert(c24.compress(make_zp(24u), slice.data(), slice.size(), d24.data(), d24.size(), sz24) == BULATLZ_OK);
-            assert(c24.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 24u && inf.ht3_table_bytes == (64ULL << 20));
+            assert(c24.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 24u && inf.ht3_table_bytes == (128ULL << 20));
 #ifdef BULATLZ_HAS_LIBZSTD_DECODER
             verify_zstd_decompress(d24.data(), sz24, slice);
 #endif
@@ -1006,6 +1013,23 @@ void test_overrun_parity_and_short_matches() {
                 assert(s0 == s128 && std::memcmp(d0.data(), d128.data(), s0) == 0);
 #ifdef BULATLZ_HAS_LIBZSTD_DECODER
                 verify_zstd_decompress(d0.data(), s0, payload);
+#endif
+            }
+
+            // dict_size > 512 MiB (1 GiB & 2 GiB) clamps short_max_dist to 0x1FFFFFFF (512 MiB - 1) cleanly
+            for (uint32_t big_d : {1u << 30, 1u << 31}) {
+                bulatlz::Params zp_big = zp;
+                zp_big.dict_size       = big_d;
+                zp_big.hash_bits       = 8u;
+                std::vector<uint8_t> dst_big(bulatlz::compress_bound(zp_big, payload.size()));
+                size_t               sz_big = 0u;
+                bulatlz::Stats       st_big{};
+                assert(comp.compress(zp_big, payload.data(), payload.size(), dst_big.data(), dst_big.size(), sz_big, &st_big)
+                       == BULATLZ_OK);
+                assert(st_big.matches == 0u && st_big.match_tokens == st0.match_tokens && sz_big == sz0);
+                assert(std::memcmp(dst_big.data(), dst0.data(), sz0) == 0);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                verify_zstd_decompress(dst_big.data(), sz_big, payload);
 #endif
             }
 

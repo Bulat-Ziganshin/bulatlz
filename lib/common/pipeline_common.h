@@ -42,6 +42,7 @@ typedef struct bulatlz_codec_spec {
     uint32_t    default_chain_len;
     uint32_t    default_fast_match_len;
     uint32_t    default_parser_k;
+    uint32_t    default_parser_k_w8;
     uint32_t    default_ht3_bits;
     uint64_t    default_hash_budget;
     bool        hash_budget_scales_with_dict;
@@ -146,7 +147,7 @@ static inline uint32_t bulatlz_calc_hash_bits(uint64_t target_bytes, uint32_t ch
 }
 
 static inline uint32_t bulatlz_calc_ht3_bits(uint64_t target_bytes) {
-    const uint64_t div_entries = target_bytes / (uint64_t)sizeof(uint32_t);
+    const uint64_t div_entries = target_bytes / (uint64_t)sizeof(bulatlz_ht3_entry);
     const uint64_t raw_entries = (div_entries > 2u) ? div_entries : 2u;
     const uint64_t entries     = bulatlz_next_pow2(raw_entries);
     const uint32_t bits        = bulatlz_ctz64(entries);

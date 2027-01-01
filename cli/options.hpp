@@ -363,7 +363,7 @@ inline bool parse_param_list(const std::string& list,
                 ov.fast_match_len = static_cast<uint32_t>(v);
             } else if (klow == "parserk" || klow == "k") {
                 uint64_t v = 0u;
-                if (!parse_u64_strict(val, "parserK", v, err, 3u, 5u)) {
+                if (!parse_u64_strict(val, "parserK", v, err, 2u, 5u)) {
                     return false;
                 }
                 ov.has_parser_k = true;
@@ -1035,15 +1035,15 @@ inline void print_full_help(const char* prog) {
         "  hashLog=N, hlog=N       Log2 of total hash-table slots (8 * 2^N bytes, up to 32 GiB)\n"
         "  hash=S, h=S             Hash-table budget in bytes (rounded up to 2^k rows, <= 32 GiB)\n"
         "  hashBits=N, hb=N        Direct log2 of hash-table rows (1..29/28/27 for W=8/16/32)\n"
-        "  ht3=S                   Zstd Pass 3 short-match table budget in bytes (rounded up to 2^k, <= 64 MiB)\n"
-        "  ht3Log=N, ht3Bits=N     Zstd Pass 3 short-match table log2 entries (1..24 -> 8 B..64 MiB; default: 14)\n"
+        "  ht3=S                   Zstd Pass 3 short-match table budget in bytes (rounded up to 2^k, <= 128 MiB)\n"
+        "  ht3Log=N, ht3Bits=N     Zstd Pass 3 short-match table log2 entries (1..24 -> 16 B..128 MiB; default: 14)\n"
         "  searchLog=N, slog=N     Log2 of chain width W (3..5 -> W=8, 16, 32)\n"
         "  chain=W, w=W            Hash-table row width W (8, 16, or 32)\n"
         "  minMatch=N, mml=N, n=N  Minimum match length N (3, 4, or 5 for Zstd; 4 or 5 for DEFLATE)\n"
         "  maxMatch=N, m=N         Maximum match length (>= max(N, M))\n"
         "  blockSize=S, block=S, b=S  Parser/codec block size (Zstd <= 128 KiB)\n"
         "  fastMatch=M, x=M, M=M   Pass 2 SIMD compare width (32 or 64)\n"
-        "  parserK=K, k=K, K=K     Pass 3 inline matches per position (3, 4, or 5)\n"
+        "  parserK=K, k=K, K=K     Pass 3 inline matches per position (2..5; default: 2 for Zstd W=8, 3 otherwise)\n"
         "  overlapLog=N, ovlog=N   MT job overlap log (0=auto 100%%, 1=none, 2..9=dict>>(9-N))\n"
         "  overlap=S               MT job overlap in bytes (clamped to dict_size)\n"
         "  jobSize=S, job=S        MT job size in bytes (0=auto; same as --jobsize)\n\n"
@@ -1051,7 +1051,7 @@ inline void print_full_help(const char* prog) {
         "  BLZ_NBTHREADS           Default worker thread count when -T/--threads/--single-thread is omitted\n\n"
         "Byte-size suffixes (case-insensitive): b, k/Ki/KB/KiB, m/Mi/MB/MiB, g/Gi/GB/GiB, ^ (2^N).\n"
         "Bare numbers in dict/hash/ht3/block/overlap/jobSize mean bytes.\n\n"
-        "Built-in Zstandard levels (N=3, ht3=64 KiB, block=128 KiB; auto-downsized for small files):\n"
+        "Built-in Zstandard levels (N=3, ht3=128 KiB, block=128 KiB; K=2 for W=8, K=3 for W>=16; auto-downsized for small files):\n"
         "  -8   dict=2 MiB   hash= 4 MiB   W= 8   (hlog=19, hash_bits=16)\n"
         "  -9   dict=4 MiB   hash= 8 MiB   W= 8   (hlog=20, hash_bits=17)\n"
         "  -10  dict=4 MiB   hash=16 MiB   W= 8   (hlog=21, hash_bits=18)\n"

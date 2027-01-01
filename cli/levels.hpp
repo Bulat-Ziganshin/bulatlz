@@ -24,7 +24,7 @@ static constexpr int kBenchMaxLevel = 22;
 static constexpr uint64_t kMaxHashTableBytes = uint64_t{32} << 30; // 32 GiB Pass 1 limit
 static constexpr uint32_t kMinHt3Bits        = 1u;
 static constexpr uint32_t kMaxHt3Bits        = 24u;
-static constexpr uint64_t kMaxHt3Bytes       = uint64_t{64} << 20; // 64 MiB (2^24 x 4 B)
+static constexpr uint64_t kMaxHt3Bytes       = uint64_t{128} << 20; // 128 MiB (2^24 x 8 B)
 static constexpr uint32_t kMaxZstdBlockBytes = 131072u;
 static constexpr uint32_t kMaxDeflateBlock   = (1u << 22) - 2u;
 static constexpr uint32_t kMaxDeflateDict    = 32768u;
@@ -202,7 +202,7 @@ inline uint64_t hash_table_bytes(uint32_t hash_bits, uint32_t chain_len) noexcep
 }
 
 inline uint64_t ht3_table_bytes(uint32_t ht3_bits) noexcept {
-    return (ht3_bits > 0u) ? (uint64_t{4} << ht3_bits) : 0u;
+    return (ht3_bits > 0u) ? (uint64_t{8} << ht3_bits) : 0u;
 }
 
 inline const char* codec_name(uint32_t codec) noexcept {
@@ -236,14 +236,14 @@ inline bool hash_bytes_to_bits(uint64_t     table_bytes,
 
 inline bool ht3_bytes_to_bits(uint64_t table_bytes, uint32_t& out_bits, std::string& err) {
     if (table_bytes > kMaxHt3Bytes) {
-        err = "ht3 table size exceeds 64 MiB limit";
+        err = "ht3 table size exceeds 128 MiB limit";
         return false;
     }
-    const uint64_t raw_entries = std::max<uint64_t>(table_bytes / 4u, 2u);
+    const uint64_t raw_entries = std::max<uint64_t>(table_bytes / 8u, 2u);
     const uint64_t entries     = next_pow2(raw_entries);
     const uint32_t bits        = log2_floor(entries);
     if (bits < kMinHt3Bits || bits > kMaxHt3Bits) {
-        err = "ht3 table size exceeds 64 MiB limit";
+        err = "ht3 table size exceeds 128 MiB limit";
         return false;
     }
     out_bits = bits;
@@ -307,9 +307,10 @@ inline bool resolve_params(bulatlz::Codec        codec,
         return false;
     }
 
-    const uint32_t parser_k = ov.has_parser_k ? ov.parser_k : base.parser_k;
-    if (parser_k != 3u && parser_k != 4u && parser_k != 5u) {
-        err = "parser_k (k/K) must be 3, 4, or 5";
+    const uint32_t default_k = (codec == BULATLZ_CODEC_ZSTD && chain_len == 8u) ? 2u : 3u;
+    const uint32_t parser_k  = ov.has_parser_k ? ov.parser_k : default_k;
+    if (parser_k < 2u || parser_k > 5u) {
+        err = "parser_k (k/K) must be 2, 3, 4, or 5";
         return false;
     }
 

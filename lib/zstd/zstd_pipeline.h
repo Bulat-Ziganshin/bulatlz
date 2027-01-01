@@ -144,7 +144,8 @@ void bulatlz_zstd_adaptive_price_update_from_block(bulatlz_zstd_adaptive_price_s
  * Reconstruct the optimal Zstd sequence list (`bzs_sequence[]` + `last_lit_len`) for one block
  * by walking `best_flags[0..block_len]` backward from `(cur = block_len, in_lit = end_in_lit)`.
  * When `short_dist != NULL`, matches with `len <= BULATLZ_OPT_ZSTD_SHORT_MAX_LEN` also consider
- * `short_dist[cur]` (verified against `real_buf` via `memcmp`) alongside `blk_matches`.
+ * packed `short_dist[cur] = (short_len << BULATLZ_OPT_ZSTD_SHORT_LEN_SHIFT) | dist` alongside
+ * `blk_matches` (zero src reads or memcmp).
  * Returns false on allocation failure.
  */
 bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                        best_flags,
@@ -155,8 +156,6 @@ bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                     
                                              const uint32_t*                       blk_pos,
                                              const uint32_t*                       blk_len,
                                              size_t                                blk_match_count,
-                                             const uint8_t*                        real_buf,
-                                             uint32_t                              buf_logical_start,
                                              const uint32_t*                       short_dist,
                                              const bulatlz_opt_parser_zstd_prices* prices,
                                              bulatlz_zstd_seq_buf*                 out_seqs,

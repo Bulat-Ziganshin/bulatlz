@@ -7,6 +7,7 @@
 ; Target: x86-64-v3 (AVX2 + BMI1 + BMI2 + LZCNT, tuned for AMD Zen 3),
 ;         Win64 & SysV via x86inc.asm.
 ; Exported symbols:
+;   bulatlz_asm_opt_parser_deflate_k2_avx2  (K = 2 inline matches per position)
 ;   bulatlz_asm_opt_parser_deflate_k3_avx2  (K = 3 inline matches per position)
 ;   bulatlz_asm_opt_parser_deflate_k4_avx2  (K = 4 inline matches per position)
 ;   bulatlz_asm_opt_parser_deflate_k5_avx2  (K = 5 inline matches per position)
@@ -120,7 +121,7 @@ INIT_YMM avx2
 
 ; Full single-position step (inline K matches + >K check + Modulo-2 packed DP relaxation):
 ;   %1 = label suffix (0, 1, t)
-;   %2 = K (3, 4, 5)
+;   %2 = K (2, 3, 4, 5)
 ;   %3, %4, %5, %6 = numeric YMM indices for (dp_e0, dp_o0, dp_e1, dp_o1)
 ; On exit: new (dp_e0, dp_o0, dp_e1, dp_o1) live in (m%4, m%3, m%6, m%5) and r0d += 1.
 %macro OPT_DP_STEP 6
@@ -360,6 +361,7 @@ ALIGN 32
     OPT_SLOW_EXTRA t
 %endmacro
 
+OPT_PARSER_DEFLATE_FUNC opt_parser_deflate_k2, 2
 OPT_PARSER_DEFLATE_FUNC opt_parser_deflate_k3, 3
 OPT_PARSER_DEFLATE_FUNC opt_parser_deflate_k4, 4
 OPT_PARSER_DEFLATE_FUNC opt_parser_deflate_k5, 5

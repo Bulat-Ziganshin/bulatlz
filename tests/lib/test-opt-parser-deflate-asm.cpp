@@ -5,7 +5,7 @@
 // Layout: bit-exact C++17 mirror + 64-bit math forward-DP reference, followed by:
 //   - test_static_prices_and_slots        : static DEFLATE price tables, inv_m layout & distance slot mapping
 //   - test_sizes_and_parity               : DP sizes and scalar/ASM bit-exact parity
-//   - test_match_counts_per_position      : K=3/4/5 match count edge cases per position
+//   - test_match_counts_per_position      : K=2/3/4/5 match count edge cases per position
 //   - test_match_lengths                  : min..258 length encoding boundaries
 //   - test_all_distance_slots             : full 30 DEFLATE distance slots
 //   - test_non_monotonic_prices           : non-monotonic custom price tables
@@ -106,6 +106,7 @@ struct KernelEntry {
 };
 
 static constexpr KernelEntry kKernels[] = {
+    {"k2", 2u, &bulatlz_asm_opt_parser_deflate_k2_avx2},
     {"k3", 3u, &bulatlz_asm_opt_parser_deflate_k3_avx2},
     {"k4", 4u, &bulatlz_asm_opt_parser_deflate_k4_avx2},
     {"k5", 5u, &bulatlz_asm_opt_parser_deflate_k5_avx2},
@@ -1651,7 +1652,7 @@ static void test_pass4_e2e_deflate_roundtrip() {
             if (first_stream.empty()) {
                 first_stream = r.compressed;
             } else if (r.compressed != first_stream) {
-                std::fprintf(stderr, "[FAIL] pass4 %s (%s): stream differs from k3 (%zu vs %zu bytes)\n",
+                std::fprintf(stderr, "[FAIL] pass4 %s (%s): stream differs from k2 (%zu vs %zu bytes)\n",
                              label, ke.name, r.compressed.size(), first_stream.size());
                 ++g_fail;
                 return;

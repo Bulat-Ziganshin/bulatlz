@@ -51,8 +51,8 @@ struct Options {
     uint32_t max_overrun    = lz::engine::overrun_for(256);
     uint32_t asm_pass       = 0;          // -pass<N> (0=off, 1=Pass1, 2=Pass1..2, 3=Pass1..3, 4=full encode)
     uint32_t pass2_fast_len       = 32;         // -x (ASM Pass 2 fast compare width: 32 or 64)
-    uint32_t opt_parser_k         = 3;          // -k (ASM Pass 3 inline matches per position: 3, 4, or 5)
-    uint64_t opt_parser_ht3_bytes = 0;          // -ht3 (ASM Zstd Pass 3 short-match table bytes; 0 = default 64 KiB)
+    uint32_t opt_parser_k         = 0;          // -k (ASM Pass 3 inline matches per position: 2..5; 0 = auto)
+    uint64_t opt_parser_ht3_bytes = 0;          // -ht3 (ASM Zstd Pass 3 short-match table bytes; 0 = default 128 KiB)
     bool     deflate_codec  = false;      // enabled implicitly by -o without -zstd (real raw RFC 1951 DEFLATE)
     bool     zstd_codec     = false;      // -zstd: use Zstd price model (and libzstd encoder with -o)
     const char* output_filename = nullptr; // -o<file> (output raw DEFLATE or .zst stream file)
@@ -86,8 +86,8 @@ inline void print_usage(const char* prog) {
         "  -zstd      use Zstd RFC 8878 model (-pass0 estimator / -o .zst, or ASM -pass1..-pass4)\n"
         "  -o<file>   write compressed stream to <file> (DEFLATE by default, or .zst with -zstd)\n"
         "  -x<N>      ASM Pass 2 fast compare width M: 32 or 64 (default: 32)\n"
-        "  -k<N>      ASM Pass 3 inline matches per position K: 3, 4, or 5 (default: 3)\n"
-        "  -ht3<S>    ASM Zstd Pass 3 short-match table size, rounded to 2^N (default: 64k, max: 64m; bare N means 2^N)\n"
+        "  -k<N>      ASM Pass 3 inline matches per position K: 2..5 (default: auto; 2 for Zstd W=8, 3 otherwise)\n"
+        "  -ht3<S>    ASM Zstd Pass 3 short-match table size, rounded to 2^N (default: 128k, max: 128m; bare N means 2^N)\n"
         , prog);
 }
 
@@ -433,8 +433,8 @@ inline ParseStatus parse(int argc, char** argv, Options& opts) {
                 if (!parse_byte_size(p, "-ht3", bytes, '^', 1, false)) {
                     return ParseStatus::error;
                 }
-                if (bytes > (64ULL << 20)) {
-                    std::fprintf(stderr, "Error: invalid value for -ht3: '%s' (maximum 64 MiB)\n", ht3_str);
+                if (bytes > (128ULL << 20)) {
+                    std::fprintf(stderr, "Error: invalid value for -ht3: '%s' (maximum 128 MiB)\n", ht3_str);
                     return ParseStatus::error;
                 }
                 opts.opt_parser_ht3_bytes = bytes;
@@ -517,8 +517,8 @@ inline ParseStatus parse(int argc, char** argv, Options& opts) {
                     opts.pass2_fast_len = static_cast<uint32_t>(val);
                     break;
                 case 'k':
-                    if (val != 3 && val != 4 && val != 5) {
-                        std::fprintf(stderr, "Error: invalid value for %s: '%s' (expected 3, 4, or 5)\n", arg, val_str);
+                    if (val < 2 || val > 5) {
+                        std::fprintf(stderr, "Error: invalid value for %s: '%s' (expected 2, 3, 4, or 5)\n", arg, val_str);
                         return ParseStatus::error;
                     }
                     opts.opt_parser_k = static_cast<uint32_t>(val);

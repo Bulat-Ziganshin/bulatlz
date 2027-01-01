@@ -180,7 +180,7 @@ void test_status_and_defaults() {
     assert(zdef.max_match_len == 256u);
     assert(zdef.chain_len == 8u);
     assert(zdef.fast_match_len == 32u);
-    assert(zdef.parser_k == 3u);
+    assert(zdef.parser_k == 2u);
     assert(zdef.content_checksum == 0u);
     assert(zdef.ht3_bits == 14u);
 
@@ -266,7 +266,7 @@ void test_status_and_defaults() {
                 assert(p.max_match_len == 256u);
                 assert(p.block_size == 131072u);
                 assert(p.fast_match_len == 32u);
-                assert(p.parser_k == 3u);
+                assert(p.parser_k == ((e.chain == 8u) ? 2u : 3u));
                 assert(p.content_checksum == 0u);
                 assert(p.ht3_bits == 14u);
             }
@@ -668,6 +668,8 @@ void test_error_codes(bool has_v3) {
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.min_match_len = 6u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.content_checksum = 2u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.chain_len = 32u; p.hash_bits = 28u; });
+        expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.parser_k = 1u; });
+        expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.parser_k = 6u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.ht3_bits = 25u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.ht3_bits = UINT32_MAX; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.min_match_len = 4u; p.ht3_bits = 25u; });
@@ -683,6 +685,7 @@ void test_error_codes(bool has_v3) {
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.min_match_len = 3u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.chain_len = 12u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.fast_match_len = 48u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.parser_k = 1u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.parser_k = 6u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.hash_bits = 30u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.chain_len = 16u; p.hash_bits = 29u; });
@@ -1029,18 +1032,27 @@ void test_diagnostic_passes_and_telemetry() {
     assert(cctx.get_info(zinfo) == BULATLZ_OK);
     assert(zinfo.hash_table_bytes > 0u);
     assert(zinfo.pass1_prefetch == 64u);
-    assert(zinfo.ht3_bits == 14u && zinfo.ht3_table_bytes == 65536u);
+    assert(zinfo.ht3_bits == 14u && zinfo.ht3_table_bytes == 131072u);
 
-    // Zero-init ht3_bits resolves to 14; explicit custom ht3_bits=16 reports 256 KiB; inactive (N=4/5 or pass<3) accepts 24 and reports 0
+    // Zero-init ht3_bits resolves to 14 (128 KiB); explicit ht3_bits=16 reports 512 KiB;
+    // parser_k in {0, 2..5} accepted on both codecs; inactive (N=4/5 or pass<3) accepts 24 and reports 0
     {
+        for (bulatlz_codec codec : {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD}) {
+            for (uint32_t k : {0u, 2u, 3u, 4u, 5u}) {
+                bulatlz::Params kp = bulatlz::default_params(codec);
+                kp.hash_bits       = 8u;
+                kp.parser_k        = k;
+                assert(cctx.prepare(kp, payload.size()) == BULATLZ_OK);
+            }
+        }
         bulatlz::Params zcustom = zp;
         zcustom.ht3_bits        = 0u;
         assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 14u && zinfo.ht3_table_bytes == 65536u);
+        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 14u && zinfo.ht3_table_bytes == 131072u);
 
         zcustom.ht3_bits = 16u;
         assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 16u && zinfo.ht3_table_bytes == 262144u);
+        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 16u && zinfo.ht3_table_bytes == 524288u);
 
         zcustom.ht3_bits = 24u;
         zcustom.pass     = BULATLZ_PASS_CANDIDATES;
@@ -1180,7 +1192,7 @@ void test_diagnostic_passes_and_telemetry() {
         assert(fi.hash_table_rows == (uint64_t{1} << fp.hash_bits));
         assert(fi.hash_table_bytes == fi.hash_table_rows * static_cast<uint64_t>(fp.chain_len) * 8u);
         if (codec == BULATLZ_CODEC_ZSTD) {
-            assert(fi.ht3_bits == fp.ht3_bits && fi.ht3_table_bytes == (uint64_t{4} << fp.ht3_bits));
+            assert(fi.ht3_bits == fp.ht3_bits && fi.ht3_table_bytes == (uint64_t{8} << fp.ht3_bits));
         } else {
             assert(fi.ht3_bits == 0u && fi.ht3_table_bytes == 0u);
         }

@@ -5,7 +5,7 @@
 // Layout: bit-exact C++17 mirror + 64-bit math 2-state DP reference, followed by:
 //   - test_default_prices_and_of_codes            : Zstd default LL/ML/OF price tables, inv_m layout & offset codes
 //   - test_sizes_and_parity                       : DP sizes and scalar/ASM bit-exact parity
-//   - test_match_counts_per_position              : K=3/4/5 match count edge cases per position
+//   - test_match_counts_per_position              : K=2/3/4/5 match count edge cases per position
 //   - test_match_lengths                          : min..256 length boundaries
 //   - test_all_offset_codes                       : full Zstd offset code table coverage
 //   - test_negative_diff_ll_and_clamping          : negative diff_ll clamping invariants
@@ -94,6 +94,7 @@ struct KernelEntry {
 };
 
 static constexpr KernelEntry kKernels[] = {
+    {"k2", 2u, &bulatlz_asm_opt_parser_zstd_k2_avx2},
     {"k3", 3u, &bulatlz_asm_opt_parser_zstd_k3_avx2},
     {"k4", 4u, &bulatlz_asm_opt_parser_zstd_k4_avx2},
     {"k5", 5u, &bulatlz_asm_opt_parser_zstd_k5_avx2},
@@ -633,7 +634,7 @@ static void check_case(const char* label,
                     ma_with_sentinels.cur.data(),
                     ma_with_sentinels.pos.data(),
                     ma_with_sentinels.len.data(),
-                    num_valid_matches, nullptr, 0u, nullptr, &prices,
+                    num_valid_matches, nullptr, &prices,
                     &seqs.buf, &last_lits, &lits, &mats);
                 assert(tb_ok);
                 (void)tb_ok;
@@ -1344,7 +1345,7 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
         bulatlz_opt_parser_zstd_prices prices{};
         bulatlz_init_zstd_default_prices(&prices, c.N, kMaxLen);
 
-        // Run all 3 kernels (k3, k4, k5) and compare costs & compressed frames
+        // Run all 4 kernels (k2, k3, k4, k5) and compare costs & compressed frames
         uint64_t prev_cost = 0u;
         std::vector<uint8_t> prev_frame;
 
@@ -1395,7 +1396,7 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
                     flags.data(), block_start, block_len, end_in_lit,
                     blk_matches.cur_data(), blk_matches.pos_data(),
                     blk_matches.len_data(), blk_matches.size(),
-                    nullptr, 0u, nullptr,
+                    nullptr,
                     &prices, &block_seqs.buf, &last_lits, &total_lits, &total_mats);
                 assert(tb_ok);
                 (void)tb_ok;
@@ -1829,7 +1830,7 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
                     flags.data(), block_start, block_len, end_in_lit,
                     blk_matches.cur_data(), blk_matches.pos_data(),
                     blk_matches.len_data(), blk_matches.size(),
-                    nullptr, 0u, nullptr,
+                    nullptr,
                     &prices, &block_seqs.buf, &last_lits, &total_lits, &total_mats);
                 assert(tb_ok);
                 (void)tb_ok;
@@ -1932,17 +1933,19 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
             return {total_cost, std::move(dst)};
         };
 
-        const auto static_k3 = run_e2e(kKernels[0], false);
-        const auto adapt_k3  = run_e2e(kKernels[0], true);
-        const auto adapt_k4  = run_e2e(kKernels[1], true);
-        const auto adapt_k5  = run_e2e(kKernels[2], true);
+        const auto static_k2 = run_e2e(kKernels[0], false);
+        const auto adapt_k2  = run_e2e(kKernels[0], true);
+        const auto adapt_k3  = run_e2e(kKernels[1], true);
+        const auto adapt_k4  = run_e2e(kKernels[2], true);
+        const auto adapt_k5  = run_e2e(kKernels[3], true);
 
         // Adaptive pricing must strictly improve compressed size on skewed multi-block data
-        assert(adapt_k3.second.size() < static_k3.second.size());
-        // k3 == k4 == k5 bit-exactness across adaptive multi-block Pass 4
-        assert(adapt_k4.first == adapt_k3.first && adapt_k4.second == adapt_k3.second);
-        assert(adapt_k5.first == adapt_k3.first && adapt_k5.second == adapt_k3.second);
-        g_pass += 4;
+        assert(adapt_k2.second.size() < static_k2.second.size());
+        // k2 == k3 == k4 == k5 bit-exactness across adaptive multi-block Pass 4
+        assert(adapt_k3.first == adapt_k2.first && adapt_k3.second == adapt_k2.second);
+        assert(adapt_k4.first == adapt_k2.first && adapt_k4.second == adapt_k2.second);
+        assert(adapt_k5.first == adapt_k2.first && adapt_k5.second == adapt_k2.second);
+        g_pass += 5;
     }
 }
 

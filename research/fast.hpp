@@ -67,7 +67,7 @@ inline bool run_asm_pipeline(const uint8_t* buf, size_t filesize, size_t src_ove
     params.fast_match_len  = opts.pass2_fast_len;
     params.parser_k        = opts.opt_parser_k;
     if (opts.opt_parser_ht3_bytes > 0u) {
-        const uint64_t div_entries = opts.opt_parser_ht3_bytes / sizeof(uint32_t);
+        const uint64_t div_entries = opts.opt_parser_ht3_bytes / 8u;
         const uint64_t raw_entries = (div_entries > 2u) ? div_entries : 2u;
         const uint64_t entries     = lz::engine::next_pow2(raw_entries);
         params.ht3_bits            = lz::engine::ctz64(entries);
@@ -98,11 +98,14 @@ inline bool run_asm_pipeline(const uint8_t* buf, size_t filesize, size_t src_ove
     bulatlz::CctxInfo info{};
     static_cast<void>(cctx.get_info(info));
 
+    const uint32_t eff_k = (opts.opt_parser_k != 0u)
+                               ? opts.opt_parser_k
+                               : ((opts.zstd_codec && cfg.max_chain_len == 8u) ? 2u : 3u);
     const char* const cfg_prefix = opts.zstd_codec ? "Config (ASM, Zstd)" : "Config (ASM)";
     std::printf("File: %s (%s bytes)\n", opts.filename, format_u64(filesize).c_str());
     if (run_pass3) {
         std::printf("%s: mode=pass%u, W=%u, M=%u, K=%u, block=%s, p1_pref=%u, dictsize=%s, hash_bits=%u (table=%s, rows=%s), N=%u, max_len=%u, cap=%u",
-                    cfg_prefix, pass, cfg.max_chain_len, opts.pass2_fast_len, opts.opt_parser_k,
+                    cfg_prefix, pass, cfg.max_chain_len, opts.pass2_fast_len, eff_k,
                     format_u64(opts.optblock_bytes).c_str(), info.pass1_prefetch,
                     format_u64(cfg.dictsize).c_str(), info.hash_bits,
                     detail::format_table_size(info.hash_table_bytes).c_str(),

@@ -83,7 +83,9 @@ BULATLZ_API bulatlz_status bulatlz_params_init_default(bulatlz_params* params, b
     params->max_match_len    = spec->default_max_match_len;
     params->chain_len        = spec->default_chain_len;
     params->fast_match_len   = spec->default_fast_match_len;
-    params->parser_k         = spec->default_parser_k;
+    params->parser_k         = (spec->default_chain_len == 8u)
+                                   ? spec->default_parser_k_w8
+                                   : spec->default_parser_k;
     params->content_checksum = 0u;
     params->ht3_bits         = spec->default_ht3_bits;
     return BULATLZ_OK;
@@ -157,7 +159,9 @@ BULATLZ_API bulatlz_status bulatlz_params_init_level(bulatlz_params* params,
     params->max_match_len    = spec->default_max_match_len;
     params->chain_len        = preset->chain_len;
     params->fast_match_len   = spec->default_fast_match_len;
-    params->parser_k         = spec->default_parser_k;
+    params->parser_k         = (preset->chain_len == 8u)
+                                   ? spec->default_parser_k_w8
+                                   : spec->default_parser_k;
     params->content_checksum = 0u;
     params->ht3_bits         = ht3_bits;
     return BULATLZ_OK;
