@@ -110,11 +110,15 @@ typedef struct bulatlz_mf_workspace {
     bulatlz_aligned_buf candidates;
     bulatlz_aligned_buf matches;
     bulatlz_aligned_buf lut;
+    uint8_t*            best_dp_raw;
     uint8_t*            best_dp_bytes;
     size_t              best_dp_cap;
+    uint32_t*           first_match;
+    size_t              first_match_cap;
     uint32_t*           short_dist;
     size_t              short_dist_cap;
     bulatlz_match_buf   blk_matches;
+    uint32_t            batch_match_base;
 
     bool                 lut_inited;
     bool                 table_dirty;

@@ -671,6 +671,19 @@ if(BULATLZ_BUILD_TESTS)
         set_tests_properties(test-opt-parser-zstd-s3-asm PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
+    # 6c. AVX2 Zstd Backward Traceback (Pass 4) NASM kernel verification test (lib)
+    if(TARGET bulatlz_asm AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/test-opt-traceback-zstd-asm.cpp")
+        add_executable(test-opt-traceback-zstd-asm
+            tests/lib/test-opt-traceback-zstd-asm.cpp
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/zstd/zstd_pipeline.c"
+        )
+        target_include_directories(test-opt-traceback-zstd-asm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(test-opt-traceback-zstd-asm PRIVATE BULATLZ_HAS_ASM=1)
+        target_link_libraries(test-opt-traceback-zstd-asm PRIVATE bulatlz_warnings bulatlz_test_flags bulatlz_asm bulatlz_zstd)
+        add_test(NAME test-opt-traceback-zstd-asm COMMAND test-opt-traceback-zstd-asm --verify)
+        set_tests_properties(test-opt-traceback-zstd-asm PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     # 7. Strict C++11 / C11 public API consumer tests (strictly isolated to include/)
     foreach(_api_test IN ITEMS test-bulatlz-api-contracts test-bulatlz-api-roundtrip test-bulatlz-api-multistep test-bulatlz-api-safety)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/${_api_test}.cpp")

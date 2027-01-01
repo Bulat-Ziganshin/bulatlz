@@ -1790,6 +1790,7 @@ bool run_verification_suite() {
                         }
                         bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1024u, 0u), bf_v(1024u, 0u);
+                        std::vector<uint32_t> fm_ref(1024u, 0xCAFEBABEu), fm_v(1024u, 0xDEADBEEFu);
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
                         zcr.src = raw_slice.data(); zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 2048u; zcr.pos_end = 3072u;
@@ -1797,16 +1798,18 @@ bool run_verification_suite() {
                         zcr.dp[0] = BULATLZ_OPT_ZSTD_INF_STATE;
                         for (uint32_t i = 1u; i < 32u; ++i) { zcr.dp[i] = BULATLZ_OPT_PARSER_INF32; }
                         zcr.best_flags = bf_ref.data();
+                        zcr.first_match = fm_ref.data();
 
                         zcv = zcr;
                         zcv.src = reinterpret_cast<const uint8_t*>(virt_addr);
                         zcv.matches = out_v.u32();
                         zcv.pos_start = base_off + 2048u; zcv.pos_end = base_off + 3072u;
                         zcv.best_flags = bf_v.data();
+                        zcv.first_match = fm_v.data();
 
                         const uint64_t cr = bulatlz_asm_opt_parser_zstd_k3_avx2(&zcr);
                         const uint64_t cv = bulatlz_asm_opt_parser_zstd_k3_avx2(&zcv);
-                        virt_ok &= (cr == cv) && (bf_ref == bf_v);
+                        virt_ok &= (cr == cv) && (bf_ref == bf_v) && (fm_ref == fm_v);
                     }
 
                     // Synthetic 2/4 GiB wraparound: age t_virt by base_off -> table must equal t_ref bit-for-bit!
@@ -1962,6 +1965,7 @@ bool run_verification_suite() {
                         }
                         bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1536u, 0u), bf_v(1536u, 0u);
+                        std::vector<uint32_t> fm_ref(1536u, 0xCAFEBABEu), fm_v(1536u, 0xDEADBEEFu);
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
                         zcr.src = low_mem; zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 1024u; zcr.pos_end = 2560u;
@@ -1969,15 +1973,17 @@ bool run_verification_suite() {
                         zcr.dp[0] = BULATLZ_OPT_ZSTD_INF_STATE;
                         for (uint32_t i = 1u; i < 32u; ++i) { zcr.dp[i] = BULATLZ_OPT_PARSER_INF32; }
                         zcr.best_flags = bf_ref.data();
+                        zcr.first_match = fm_ref.data();
 
                         zcv = zcr;
                         zcv.src = nullptr;
                         zcv.matches = out_v.u32();
                         zcv.pos_start = low_pos + 1024u; zcv.pos_end = low_pos + 2560u;
                         zcv.best_flags = bf_v.data();
+                        zcv.first_match = fm_v.data();
 
                         virt_ok &= (bulatlz_asm_opt_parser_zstd_k3_avx2(&zcr) ==
-                                    bulatlz_asm_opt_parser_zstd_k3_avx2(&zcv)) && (bf_ref == bf_v);
+                                    bulatlz_asm_opt_parser_zstd_k3_avx2(&zcv)) && (bf_ref == bf_v) && (fm_ref == fm_v);
                     }
 
 #ifdef _WIN32

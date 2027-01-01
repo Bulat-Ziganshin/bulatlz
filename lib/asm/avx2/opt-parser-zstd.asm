@@ -33,7 +33,8 @@
 ;     breaking the YMM recurrence to `pos -> pos + 3`.
 ;   - Scalar 2-state literal track (dp_L in r5, litlen in r6 clamped to 128) handles
 ;     arbitrary negative diff_ll[litlen] natively and exact free trailing literals.
-;   - Writes 1-byte best_flags[pos] = (dp_M & 31) | (match_from_lit << 5) | (from_M << 6).
+;   - Writes 1-byte best_flags[pos] = (dp_M & 31) | (match_from_lit << 5) | (from_M << 7)
+;     and 4-byte first_match[pos] = match_idx at step entry for O(1) AVX2 traceback.
 ;   - 2x-unrolled hot loop (zero vmovdqa swaps) with exact min_true renormalization
 ;     every OPT_PARSER_RENORM_CHUNK (4096) positions preserving dp_L >= ll_prices[litlen].
 ; =============================================================================
@@ -47,6 +48,7 @@ w_even:     times 8 dw 32, 0
 w_odd:      times 8 dw 0, 32
 inf_mask:   times 8 dd 0x1FFFFFFF
 inf_tail:   times 8 dd 0xFFFFFFFF
+c_max_len:  dd OPT_ZSTD_MAX_LEN
 
 SECTION .text
 
@@ -67,7 +69,7 @@ INIT_YMM avx2
 ;   r7  = matches (const uint32_t*: cur +0, pos +OUT_STRIDE, len +2*OUT_STRIDE)
 ;   r8  = prices (const OptParserZstdPrices*, including inv_m at +2336, row 0 at +2592)
 ;   r9  = 0 (constant for cmovae/cmova/cmovz)
-;   r10 = 34 (OPT_ZSTD_MAX_LEN constant for cmova)
+;   r10 = first_match - (pos_start + 1)*4 (so [r10 + r0*4] writes first_match[cur_pos - pos_start])
 ;   r11 = src - 1 (so [r11 + r0] reads src[cur_pos])
 ;   r12 = best_flags - (pos_start + 1) (so [r12 + r0] writes best_flags[cur_pos - pos_start])
 ;   r13 = ht3 (bulatlz_ht3_entry*, 8B/slot {pos_p1, data4}, USE_S3=1 only)
@@ -154,11 +156,11 @@ INIT_YMM avx2
 %macro OPT_ZSTD_MATCH_SLOT 1
     mov     r3d, dword [r7 + r1*4 + (%1)*4]                       ; out_cur[idx + i]
     mov     r4d, dword [r7 + r1*4 + 2*OUT_STRIDE + (%1)*4]        ; out_len[idx + i]
-    cmp     r4d, OPT_ZSTD_MAX_LEN
-    cmova   r4d, r10d                                             ; clamp len <= 34
     cmp     r3d, r0d                                              ; CF=1 <=> out_cur == cur_pos
     cmovae  r4d, r9d                                              ; mask future/sentinel match -> len = 0 (keeps CF)
     adc     r2, 0                                                 ; advance next_idx if match belongs to cur_pos
+    cmp     r4d, OPT_ZSTD_MAX_LEN
+    cmova   r4d, dword [rel c_max_len]                            ; clamp len <= 34 (branchless)
     shl     r4d, 5                                                ; len * 32 -> byte offset into inv_m
 
     sub     r3d, dword [r7 + r1*4 + OUT_STRIDE + (%1)*4]          ; dist = out_cur - out_match (>= 1), zero-extends r3
@@ -187,6 +189,7 @@ INIT_YMM avx2
 ;   %10 = DO_PREFETCH for s3 (1 in .loop, 0 in .tail)
 ; On exit: new (dp_e0, dp_o0, dp_e1, dp_o1) live in (m%4, m%3, m%6, m%5) and r0d += 1.
 %macro OPT_ZSTD_DP_STEP 10
+    mov     dword [r10 + r0*4], r1d                 ; first_match[cur_pos - pos_start] = match_idx
     mov     r2, r1                                  ; next_idx = match_idx
 %assign _slot 0
 %rep %2
@@ -227,7 +230,7 @@ INIT_YMM avx2
     and     r2d, 32                                 ; bit 5 = match_from_lit << 5
     or      r4d, r2d                                ; r4d = (len - 3) | (match_from_lit << 5)
 
-    ; 3. Scalar 2-state literal track update: dp_L[pos + 1], litlen, bit 6 = from_M
+    ; 3. Scalar 2-state literal track update: dp_L[pos + 1], litlen, bit 7 = from_M
     add     r3d, dword [r8 + OptParserZstdPrices.ll_prices + 4] ; cand_new = dp_M_cost + (ll[1] << 5)
     add     r5d, dword [r8 + OptParserZstdPrices.diff_ll + r6*4] ; cand_ext = dp_L + (diff_ll[litlen] << 5)
     lea     r2d, [r6 + 1]                           ; next_ll = litlen + 1 (1..129)
@@ -238,7 +241,7 @@ INIT_YMM avx2
     mov     r6d, 1                                  ; tentative litlen = 1 (mov preserves CF)
     cmovae  r6d, r2d                                ; if !from_M -> litlen = next_ll (preserves CF)
     sbb     r2d, r2d                                ; -1 if from_M, else 0
-    and     r2d, 64                                 ; bit 6 = from_M << 6
+    and     r2d, 128                                ; bit 7 = from_M << 7 (0x80 for vpmovmskb)
     or      r4d, r2d                                ; r4d = full best_flags[pos]
     mov     byte [r12 + r0], r4b                    ; store best_flags[pos]
 
@@ -278,7 +281,7 @@ ALIGN 16
     mov     r3d, dword [r7 + r2*4]                       ; out_cur[r2] (== cur_pos)
     mov     r4d, dword [r7 + r2*4 + 2*OUT_STRIDE]        ; out_len[r2]
     cmp     r4d, OPT_ZSTD_MAX_LEN
-    cmova   r4d, r10d                                    ; clamp len <= 34
+    cmova   r4d, dword [rel c_max_len]                   ; clamp len <= 34
     shl     r4d, 5                                       ; len * 32
 
     sub     r3d, dword [r7 + r2*4 + OUT_STRIDE]          ; dist = out_cur - out_match (>= 1), zero-extends r3
@@ -384,7 +387,9 @@ cglobal %1, 1, 13, 16, -48, ctx
     mov     r7,  [r0 + OptParserZstdCtx.matches]    ; cur +0, pos +OUT_STRIDE, len +2*OUT_STRIDE
     mov     r8,  [r0 + OptParserZstdCtx.prices]     ; prices + inv_m
     xor     r9d, r9d                                ; const 0
-    mov     r10d, OPT_ZSTD_MAX_LEN                  ; const 34
+    lea     r4,  [r1*4 + 4]                         ; (uint64_t)(pos_start + 1) * 4 (r1 zero-extended)
+    mov     r10, [r0 + OptParserZstdCtx.first_match]
+    sub     r10, r4                                 ; first_match - (pos_start + 1) * 4
     mov     r11, [r0 + OptParserZstdCtx.src]
     dec     r11                                     ; src - 1 so [r11 + r0] == src[pos]
     mov     r12, [r0 + OptParserZstdCtx.best_flags]
@@ -393,7 +398,6 @@ cglobal %1, 1, 13, 16, -48, ctx
 %if (%3) != 0
     mov     r13, [r0 + OptParserZstdCtx.ht3]
     mov     r14, [r0 + OptParserZstdCtx.short_dist]
-    lea     r4,  [r1*4 + 4]                         ; (uint64_t)(pos_start + 1) * 4
     sub     r14, r4                                 ; short_dist - (pos_start + 1) * 4
     mov     r3d, dword [r0 + OptParserZstdCtx.short_max_dist]
     mov     dword [rsp + 40], r3d

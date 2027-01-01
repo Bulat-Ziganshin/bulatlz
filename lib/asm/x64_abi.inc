@@ -214,7 +214,7 @@ endstruc
     %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 3712)"
 %endif
 
-; Streaming context struct for 2-state AVX2 Zstd optimal parser (224 bytes).
+; Streaming context struct for 2-state AVX2 Zstd optimal parser (232 bytes).
 struc OptParserZstdCtx
     .src:            resq 1    ; +0
     .matches:        resq 1    ; +8   (cur at +0, pos at +OUT_STRIDE, len at +2*OUT_STRIDE)
@@ -234,8 +234,36 @@ struc OptParserZstdCtx
     .short_dist:     resq 1    ; +208 (s3 only: out packed (short_len << 29) | dist)
     .ht3_shift:      resd 1    ; +216 (s3 only: 32 - ht3_bits in [8..31])
     ._pad:           resd 1    ; +220
+    .first_match:    resq 1    ; +224 (out: first_match[pos_end - pos_start], entry match_idx)
 endstruc
 
-%if OptParserZstdCtx_size != 224
-    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 224)"
+%if OptParserZstdCtx_size != 232
+    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 232)"
+%endif
+
+; =============================================================================
+; lib/asm/avx2/opt-traceback-zstd.asm
+;   bulatlz_asm_traceback_zstd_avx2
+; =============================================================================
+
+; Context struct for AVX2 Zstd backward traceback (88 bytes).
+struc TracebackZstdCtx
+    .best_flags:     resq 1    ; +0   (best_flags[0..block_len] with 32B guard prefix)
+    .first_match:    resq 1    ; +8   (first_match[0..block_len-1])
+    .blk_cur:        resq 1    ; +16  (SoA match cur[] with UINT32_MAX sentinel)
+    .blk_pos:        resq 1    ; +24  (SoA match pos[])
+    .blk_len:        resq 1    ; +32  (SoA match len[])
+    .short_dist:     resq 1    ; +40  (optional short_dist[0..block_len-1], NULL when N != 3)
+    .prices:         resq 1    ; +48  (OptParserZstdPrices*, reads of_prices_lz[0..63] at +0)
+    .out_seqs:       resq 1    ; +56  (preallocated >= block_len / 3 + 2 bzs_sequence entries)
+    .block_start:    resd 1    ; +64  (logical start position of this block)
+    .block_len:      resd 1    ; +68  (block length in bytes)
+    .end_in_lit:     resd 1    ; +72  (0 = end in match, non-zero = end in literal)
+    .out_num_seqs:   resd 1    ; +76  (out: number of sequences written)
+    .out_last_lits:  resd 1    ; +80  (out: trailing literals after last match)
+    .out_literals:   resd 1    ; +84  (out: total literal bytes in block)
+endstruc
+
+%if TracebackZstdCtx_size != 88
+    %error "TracebackZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 88)"
 %endif

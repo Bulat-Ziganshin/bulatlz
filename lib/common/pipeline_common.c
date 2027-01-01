@@ -33,7 +33,8 @@ void bulatlz_mf_workspace_destroy(bulatlz_mf_workspace* ws) {
     }
     bulatlz_match_buf_destroy(&ws->blk_matches);
     free(ws->short_dist);
-    free(ws->best_dp_bytes);
+    free(ws->first_match);
+    free(ws->best_dp_raw);
     bulatlz_aligned_buf_destroy(&ws->lut);
     bulatlz_aligned_buf_destroy(&ws->matches);
     bulatlz_aligned_buf_destroy(&ws->candidates);
@@ -397,6 +398,7 @@ static bulatlz_status pipeline_prepare_ht3(bulatlz_mf_workspace*          ws,
 }
 
 static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          ws,
+                                                 bulatlz_codec                  codec,
                                                  const bulatlz_resolved_params* p,
                                                  size_t                         max_src_size,
                                                  uint32_t*                      out_max_blk_len) {
@@ -459,13 +461,29 @@ static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          
     if (p->pass >= 3u) {
         const size_t need_dp = (size_t)max_blk_len + 1u;
         if (need_dp > ws->best_dp_cap) {
-            uint8_t* dp = (uint8_t*)realloc(ws->best_dp_bytes, need_dp);
-            if (dp == NULL) {
+            uint8_t* raw;
+            if (need_dp > SIZE_MAX - (size_t)BULATLZ_BEST_DP_GUARD_PREFIX) {
                 ws->last_error = "heap allocation failed";
                 return BULATLZ_ERR_NOMEM;
             }
-            ws->best_dp_bytes = dp;
+            raw = (uint8_t*)realloc(ws->best_dp_raw, (size_t)BULATLZ_BEST_DP_GUARD_PREFIX + need_dp);
+            if (raw == NULL) {
+                ws->last_error = "heap allocation failed";
+                return BULATLZ_ERR_NOMEM;
+            }
+            memset(raw, 0, BULATLZ_BEST_DP_GUARD_PREFIX);
+            ws->best_dp_raw   = raw;
+            ws->best_dp_bytes = raw + BULATLZ_BEST_DP_GUARD_PREFIX;
             ws->best_dp_cap   = need_dp;
+        }
+        if (codec == BULATLZ_CODEC_ZSTD && (size_t)max_blk_len > ws->first_match_cap) {
+            uint32_t* fm = (uint32_t*)realloc(ws->first_match, (size_t)max_blk_len * sizeof(uint32_t));
+            if (fm == NULL) {
+                ws->last_error = "heap allocation failed";
+                return BULATLZ_ERR_NOMEM;
+            }
+            ws->first_match     = fm;
+            ws->first_match_cap = (size_t)max_blk_len;
         }
     }
 
@@ -694,7 +712,7 @@ bulatlz_status bulatlz_pipeline_prepare(bulatlz_mf_workspace*    ws,
             return st;
         }
     }
-    st = pipeline_prepare_workspace(ws, &p, max_src_size, &max_blk_len);
+    st = pipeline_prepare_workspace(ws, ops->codec, &p, max_src_size, &max_blk_len);
     if (st != BULATLZ_OK) {
         return st;
     }
@@ -723,7 +741,7 @@ static bulatlz_status pipeline_begin_resolved(bulatlz_mf_workspace*          ws,
 
     /* Empty streams (pledged_src_size == 0) never execute Pass 1..3; skip scratch allocation. */
     if (pledged_src_size > 0u) {
-        st = pipeline_prepare_workspace(ws, p, scratch_src_size, &max_blk_len);
+        st = pipeline_prepare_workspace(ws, ops->codec, p, scratch_src_size, &max_blk_len);
         if (st != BULATLZ_OK) {
             return st;
         }
@@ -852,7 +870,10 @@ bulatlz_status bulatlz_pipeline_compress_chunk(bulatlz_mf_workspace*    ws,
                     return st;
                 }
             }
+        }
+        if (run_pass3) {
             bulatlz_match_buf_clear(&ws->blk_matches);
+            ws->batch_match_base = 0u;
         }
 
         bulatlz_mf_runner_init(&runner, ws, &p, &plan, src_size, src_overrun, is_final);
@@ -883,6 +904,7 @@ bulatlz_status bulatlz_pipeline_compress_chunk(bulatlz_mf_workspace*    ws,
             if (blk.next_block_end <= runner.start) {
                 uint64_t block_cost;
                 bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);
+                ws->batch_match_base = run_pass4 ? (uint32_t)ws->blk_matches.size : 0u;
                 block_cost     = ops->run_parser_step(ws, pipe, blk.parsed_pos, blk.next_block_end, blk.block_start);
                 blk.parsed_pos = blk.next_block_end;
                 st             = pipeline_finish_block(ws, ops, pipe, &blk, block_cost);
@@ -921,7 +943,9 @@ bulatlz_status bulatlz_pipeline_compress_chunk(bulatlz_mf_workspace*    ws,
             if (blk.parsed_pos < runner.logical_end) {
                 bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);
                 while (blk.parsed_pos < runner.logical_end) {
-                    const uint64_t block_cost =
+                    uint64_t block_cost;
+                    ws->batch_match_base = run_pass4 ? (uint32_t)ws->blk_matches.size : 0u;
+                    block_cost =
                         ops->run_parser_step(ws, pipe, blk.parsed_pos, blk.next_block_end, blk.block_start);
                     blk.parsed_pos = blk.next_block_end;
                     st             = pipeline_finish_block(ws, ops, pipe, &blk, block_cost);

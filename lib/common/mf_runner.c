@@ -582,6 +582,8 @@ bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
     size_t                               n;
     size_t                               nout = 0u;
 
+    ws->batch_match_base = record_matches ? (uint32_t)ws->blk_matches.size : 0u;
+
     if (pos0 >= batch_end) {
         if (write_sentinels) {
             bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);

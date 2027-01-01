@@ -275,6 +275,27 @@ static inline bool bulatlz_match_buf_append(bulatlz_match_buf* buf,
     return true;
 }
 
+static inline bool bulatlz_match_buf_write_sentinel(bulatlz_match_buf* buf) {
+    if (buf->size >= buf->cap) {
+        size_t new_cap;
+        if (buf->size == SIZE_MAX) {
+            return false;
+        }
+        if (buf->cap == 0u) {
+            new_cap = 256u;
+        } else if (buf->cap > SIZE_MAX / 2u) {
+            new_cap = buf->size + 1u;
+        } else {
+            new_cap = buf->cap * 2u;
+        }
+        if (!bulatlz_match_buf_reserve(buf, new_cap)) {
+            return false;
+        }
+    }
+    buf->cur[buf->size] = UINT32_MAX;
+    return true;
+}
+
 /*
  * Defines a growable typed sequence buffer (`<name>`, `<name>_init`, `<name>_destroy`,
  * `<name>_clear`, `<name>_reserve`, `<name>_push`) shared by DEFLATE and Zstd pipelines.

@@ -246,10 +246,10 @@ A `bulatlz_cctx` holds reusable grow-only buffers so repeated calls do not reall
 | :--- | :--- | :--- |
 | 2D Hash Table | 8 × W × 2^hash_bits bytes | Dominant allocation (e.g., 128 KiB for default DEFLATE, 1 MiB for default Zstd, up to 64 MiB for level 15 Zstd). Shared across DEFLATE ↔ Zstd switches. |
 | L2 Batch Scratch | ~84 KiB (4-byte Pass 1) / ~117 KiB (5-byte Pass 1) | Fixed 64-byte-aligned batch buffers: candidates (32 KiB), matches (48 KiB, Pass 2+), vcompress LUT (4 KiB), and 5-byte Pass 1 prefetch buffer (33 KiB). |
-| Per-Block Scratch (Pass 3+) | ~3.5 MiB at default 128 KiB block | Optimal Parser output (Pass 3+), per-block match list (Pass 4; grows dynamically on match-dense blocks), and codec sequence buffer (Pass 4). |
+| Per-Block Scratch (Pass 3+) | ~3.5 MiB DEFLATE / ~4.1 MiB Zstd at default 128 KiB block | Optimal parser decision output (Pass 3+; Zstd adds a 4 B/pos match index), per-block match list (Pass 4; grows dynamically on match-dense blocks), and codec sequence buffer (Pass 4). |
 | Short-Match Scratch (Pass 3+, N=3) | 8 × 2^ht3_bits B + 4 B/pos (576 KiB DEFLATE / 640 KiB Zstd at default ht3 and 128 KiB block) | Allocated lazily on first Pass 3+ call with N=3 (shared across DEFLATE ↔ Zstd): 3-byte short-match hash table (16 B..128 MiB, default 64 KiB DEFLATE / 128 KiB Zstd) plus a per-block short-match buffer (512 KiB at default 128 KiB block). |
 | Zstd Encoder State (Pass 4) | ~632 KiB | Allocated lazily on first Zstd Pass 4 call. |
-| DEFLATE Encoder State (Pass 4) | ~345 KiB at default 128 KiB block | Allocated lazily on first DEFLATE Pass 4 call (~4 KiB state + per-block sequence buffer sized to `block_size`). |
+| DEFLATE Encoder State (Pass 4) | ~345 KiB at default 128 KiB block | Allocated lazily on first DEFLATE Pass 4 call (~4 KiB state + per-block sequence buffer sized to block_size). |
 
 > [!IMPORTANT]
 > **Small-input sizing:** `bulatlz_compress()` honors `params->dict_size`, `params->hash_bits`, and `params->ht3_bits` verbatim without shrinking tables at compression time. For small or variable-size buffers, pass `src_size` to `bulatlz_params_init_level()` / `bulatlz::level_params()` (avoiding 64 MiB allocations on tiny inputs), or scale `dict_size`, `hash_bits`, and `ht3_bits` down manually when configuring raw parameters.
@@ -671,7 +671,7 @@ Options marked "Top-level only" default to `${PROJECT_IS_TOP_LEVEL}` (ON in stan
 
 ## 7. Compression Pipeline Architecture
 
-An LZ compressor replaces repeated substrings with (length, distance) back-references and entropy-codes the resulting stream of literals and match tokens. Consecutive stages of this process advance at fundamentally different paces — one iteration per input position, one per match candidate, one per chosen token, and one per entropy block. Fusing variable-rate stages into a single loop creates data-dependent inner loops and unpredictable CPU branches. To eliminate unpredictable control flow and decouple memory-prefetch streams, libbulatlz splits compression into four passes communicating through 64-byte-aligned, L2-cache-resident Structure-of-Arrays (SoA) batch buffers (up to 8,192 positions or 3,840 candidates per batch). AI-optimized AVX2 NASM kernels execute Passes 1–3; only Pass 4 is implemented in C:
+An LZ compressor replaces repeated substrings with (length, distance) back-references and entropy-codes the resulting stream of literals and match tokens. Consecutive stages of this process advance at fundamentally different paces — one iteration per input position, one per match candidate, one per chosen token, and one per entropy block. Fusing variable-rate stages into a single loop creates data-dependent inner loops and unpredictable CPU branches. To eliminate unpredictable control flow and decouple memory-prefetch streams, libbulatlz splits compression into four passes communicating through 64-byte-aligned, L2-cache-resident Structure-of-Arrays (SoA) batch buffers (up to 8,192 positions or 3,840 candidates per batch). AI-optimized AVX2 NASM kernels execute Passes 1–3 and Zstandard Pass 4 traceback; DEFLATE traceback, entropy encoding, and adaptive price updates run in C:
 
 ```text
 Input block (up to block_size, default 128 KiB)
@@ -684,11 +684,11 @@ Pass 2 (AVX2 ASM, 1 iter / candidate) ──► SoA matches: out_cur[], out_matc
   │                                       out_len[] (+ appended to blk_matches)   │
   ▼                                                                               │
 Pass 3 (AVX2 ASM, 1 iter / position)  ──► DP decisions: best_dp_bytes[]           │
-  │                                       (+ N=3 3–4 B lookup → short_dist[])     │
+  │                                       (+ Zstd first_match[], N=3 short_dist[])│
   └────────────────────────── repeat until end of block ──────────────────────────┘
   │
   ▼
-Pass 4 (C, once / block; traceback 1 iter / token)
+Pass 4 (once / block; traceback: Zstd AVX2 ASM / DEFLATE C; entropy & pricing in C)
   ├──► Encoded RFC 1951 DEFLATE or RFC 8878 Zstandard block
   └──► Updated adaptive symbol price tables for the next block's Pass 3
 ```
@@ -697,11 +697,11 @@ Pass 4 (C, once / block; traceback 1 iter / token)
 * **Pass 2 — Match length extension & branchless Pareto filtering** ([opt-mf-pass2.asm](../lib/asm/avx2/opt-mf-pass2.asm), *1 iteration per candidate*): Prefetches candidate source strings 64 candidates ahead, extends matches with 32- or 64-byte AVX2 comparisons (M = 32 or 64, branching to a cold loop only when all M bytes match up to `max_match_len`), and applies a branchless Pareto filter. Because closer offsets typically cost fewer bits to encode, candidates for each position arrive nearest-first and a farther candidate is kept only if it achieves a strictly longer match than all closer ones.
 * **Pass 3 — Branchless forward optimal parsing** ([opt-parser-deflate.asm](../lib/asm/avx2/opt-parser-deflate.asm), [opt-parser-zstd.asm](../lib/asm/avx2/opt-parser-zstd.asm), *1 iteration per position*): Finds a minimum-bit-cost segmentation of the block into literals and matches via forward dynamic programming (DP), pricing tokens in 1/256-bit fixed-point units. Keeping a 32-position lookahead DP window in four YMM registers lets each iteration relax all sub-lengths of up to K inline Pass 2 matches in parallel (K = 2, 3, 4, or 5, with a cold overflow loop for > K):
   * *DEFLATE:* single-state DP (match lengths N..32), writing 1 chosen-length byte per position into `best_dp_bytes[]`.
-  * *Zstandard:* 2-state DP tracking match-ending (`dp_M`, match lengths N..34) and literal-run (`dp_L`, run lengths 0..128) states separately to model non-linear literal-length FSE costs, writing 1 transition-flag byte per position into `best_dp_bytes[]`.
+  * *Zstandard:* 2-state DP tracking match-ending (`dp_M`, match lengths N..34) and literal-run (`dp_L`, run lengths 0..128) states separately to model non-linear literal-length FSE costs, writing 1 transition-flag byte per position into `best_dp_bytes[]` (with bit 7 marking literal-run starts) and recording each position's starting match index in `first_match[]`.
   * *Inline 3–4-byte lookup (N = 3):* when N = 3, Pass 3 additionally probes a shared 1-slot 3-byte hash table (`ht3`, 8 bytes/slot storing position and 4 source bytes, 16 B–128 MiB via `ht3_bits`, default 64 KiB DEFLATE / 128 KiB Zstd) to find 3–4-byte matches within `min(dict_size - 1, 512 MiB - 1)` and records packed `(length, distance)` pairs in `short_dist[]`. When N = 4 or N = 5, Pass 3 consumes only Pass 2 matches without `ht3` or `short_dist[]`.
-* **Pass 4 — Traceback, entropy encoding, and adaptive price updates** ([deflate_pipeline.c](../lib/deflate/deflate_pipeline.c), [zstd_pipeline.c](../lib/zstd/zstd_pipeline.c), *once per block; traceback 1 iteration per chosen token*): Walks `best_dp_bytes[]` backward from the end of the block to reconstruct the winning token sequence (recovering match offsets from `blk_matches`, and when N = 3 also unpacking `short_dist[]` for matches of length ≤ 4), entropy-encodes the block, and refreshes Pass 3's symbol price tables for the next block:
-  * *DEFLATE (`bulatlz_deflate_pipeline`):* Block 0 uses RFC 1951 Static Huffman prices; subsequent blocks update `bulatlz_opt_parser_prices` from the exact canonical Huffman code lengths produced by `bulatlz_deflate_block_encoder` (libdeflate backend), emitting a raw RFC 1951 DEFLATE stream.
-  * *Zstandard (`bulatlz_zstd_pipeline`):* Block 0 uses RFC 8878 predefined default FSE weights; subsequent blocks update the 4-alphabet `bulatlz_opt_parser_zstd_prices` tables (literals, literal lengths, match lengths, offsets) with 2× frequency decay (`(f >> 1) + (f & 1)`) and encode blocks incrementally via `bzs_encode_block()` (libzstd backend, persistent repeat Huffman/FSE tables, no repcodes), emitting a standard RFC 8878 .zst frame.
+* **Pass 4 — Traceback, entropy encoding, and adaptive price updates** ([opt-traceback-zstd.asm](../lib/asm/avx2/opt-traceback-zstd.asm), [deflate_pipeline.c](../lib/deflate/deflate_pipeline.c), [zstd_pipeline.c](../lib/zstd/zstd_pipeline.c), *once per block; traceback 1 iteration per chosen token*): Walks `best_dp_bytes[]` backward from the end of the block to reconstruct the winning token sequence (recovering match offsets from `blk_matches`, and when N = 3 also unpacking `short_dist[]` for matches of length ≤ 4), entropy-encodes the block, and refreshes Pass 3's symbol price tables for the next block:
+  * *DEFLATE (`bulatlz_deflate_pipeline`):* Uses C backward traceback. Block 0 uses RFC 1951 Static Huffman prices; subsequent blocks update `bulatlz_opt_parser_prices` from the exact canonical Huffman code lengths produced by `bulatlz_deflate_block_encoder` (libdeflate backend), emitting a raw RFC 1951 DEFLATE stream.
+  * *Zstandard (`bulatlz_zstd_pipeline`):* AVX2 backward traceback jumps directly to each match's candidate group via `first_match[]` and skips literal runs up to 32 bytes at a time via `vpmovmskb` + `lzcnt`. Block 0 uses RFC 8878 predefined default FSE weights; subsequent blocks update the 4-alphabet `bulatlz_opt_parser_zstd_prices` tables (literals, literal lengths, match lengths, offsets) with 2× frequency decay (`(f >> 1) + (f & 1)`) and encode blocks incrementally via `bzs_encode_block()` (libzstd backend, persistent repeat Huffman/FSE tables, no repcodes), emitting a standard RFC 8878 .zst frame.
 
 ---
 
@@ -717,8 +717,9 @@ Pass 4 (C, once / block; traceback 1 iter / token)
   * Pass 1: 2D hash-table candidate search, insert-only warmup, and table aging.
   * Pass 2: match length extension and Pareto filtering.
   * Pass 3: forward optimal-parser DP for DEFLATE and Zstandard.
+  * Pass 4: backward traceback for Zstandard.
 * **[lib/deflate/](../lib/deflate/)** — DEFLATE codec module: defaults, level presets, Pass 3 parser hooks, Pass 4 traceback with adaptive Huffman pricing, and the block-encoder adapter for libdeflate.
-* **[lib/zstd/](../lib/zstd/)** — Zstandard codec module: defaults, level presets, Pass 3 parser hooks, Pass 4 traceback with adaptive FSE/Huffman pricing, incremental libzstd frame/block encoding, and standalone frame-header/XXH64 helpers.
+* **[lib/zstd/](../lib/zstd/)** — Zstandard codec module: defaults, level presets, Pass 3/4 parser and traceback hooks, adaptive FSE/Huffman pricing, incremental libzstd frame/block encoding, and standalone frame-header/XXH64 helpers.
 * **[lib/3rd-party/](../lib/3rd-party/)** — Embedded code from open-source projects:
   * [libdeflate](../lib/3rd-party/libdeflate/) — Pass 4 RFC 1951 entropy/bitstream encoder extracted from [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate) (Huffman coding and block framing; MIT).
   * [libzstd](../lib/3rd-party/libzstd/) — Pass 4 RFC 8878 entropy/frame encoder extracted from [facebook/zstd](https://github.com/facebook/zstd) (FSE, Huffman, block/frame framing, XXH64 checksum; no match finders or decompressor; BSD-3-Clause).
