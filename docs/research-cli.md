@@ -180,7 +180,7 @@ The outermost layer starts from the main-MF defaults (`m=256`, `d=1g`, `h=dictsi
 
 ---
 
-## **8. ASM Pipeline Mode (-pass0..4, -deflate, -deflate64, -zstd, -x, -k, -ht3)**
+## **8. ASM Pipeline Mode**
 
 lz includes independent AVX2 pipelines implemented in [deflate_pipeline.c](../lib/deflate/deflate_pipeline.c) and [zstd_pipeline.c](../lib/zstd/zstd_pipeline.c) (sharing pipeline and Pass 1..2 match-finder logic in [pipeline_common.c](../lib/common/pipeline_common.c) and [mf_runner.c](../lib/common/mf_runner.c)), invoked via the public API ([bulatlz.hpp](../include/bulatlz.hpp)) from the thin CLI runner [fast.hpp](../research/fast.hpp) for measuring match-finder / optimal-parser throughput and running real RFC 1951 DEFLATE and RFC 8878 Zstandard compression.
 

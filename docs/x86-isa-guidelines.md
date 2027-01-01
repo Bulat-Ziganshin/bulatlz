@@ -26,7 +26,7 @@ Do **not** use the following instructions inside default `x86-64-v3` AVX2 kernel
 
 ---
 
-## 3. Portable AVX2 Instructions with Severe Cross-CPU Performance Cliffs
+## 3. Portable AVX2 Instructions with Performance Cliffs
 
 These instructions are architecturally valid across `x86-64-v3`, but behave very differently across microarchitectures:
 
@@ -41,7 +41,7 @@ These instructions are architecturally valid across `x86-64-v3`, but behave very
 
 ---
 
-## 4. Instructions Available on Zen 3 to Avoid (Slow / Microcoded)
+## 4. Instructions to Avoid on Zen 3
 
 Avoid these in hot loops on Zen 3 even though they are valid AVX2 / x86-64 instructions:
 

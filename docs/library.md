@@ -351,7 +351,7 @@ To avoid re-zeroing or re-hashing the 2D hash table on every streaming chunk whi
 
 For Zstandard with N = 3, the Pass 3 short-match hash table follows the same shift, aging, and reset transitions automatically; initial prefix warmup on reset is bounded to the trailing `8 * (1 << ht3_bits)` positions of the prefix.
 
-### Chunk Finalization (CONTINUE, FLUSH, FINISH) and Persistent Codec State
+### Chunk Finalization and Persistent Codec State
 
 * **`BULATLZ_END_CONTINUE`:** keeps the stream open with zero framing overhead. Raw DEFLATE carries 0–7 residual bits `(bitbuf, bitcount)` into the next chunk; Zstandard preserves Huffman/FSE repeat tables and running `XXH64` state; both codecs carry adaptive optimal-parser prices across chunk boundaries. Passing `src_size == 0` is a clean no-op (`*out_size = 0`).
 * **`BULATLZ_END_FLUSH`:** byte-aligns the output while keeping the session `ACTIVE`. Raw DEFLATE appends an RFC 1951 empty Stored block (`Z_SYNC_FLUSH`: 3 zero bits + 0–7 zero pad bits + `00 00 FF FF`, 5–6 bytes) so worker outputs can be concatenated directly without bit-shifting; Zstandard blocks are already byte-aligned (no-op when `src_size == 0`).

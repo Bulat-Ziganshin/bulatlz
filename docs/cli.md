@@ -39,9 +39,9 @@ blz [OPTIONS...] [INPUT... | -] [-o OUTPUT]
 
 blz supports compression levels -8 through -15; passing a level outside this range (such as -3 or -19) exits with an error.
 
-### Zstandard (default: N=3, ht3=128 KiB, max_match_len=256, block_size=128 KiB, M=32, K=2 for W=8 / K=3 for W≥16)
+### Zstandard
 
-Each level uses the smallest chain width W (8, 16, or 32) that beats libzstd 1.6.0 compression ratio on enwik8 at equal dictionary size and equal-or-smaller match-finder table memory:
+Shared defaults for all levels: N=3, ht3=128 KiB, max_match_len=256, block_size=128 KiB, M=32, K=2 for W=8 / K=3 for W≥16. Each level uses the smallest chain width W (8, 16, or 32) that beats libzstd 1.6.0 compression ratio on enwik8 at equal dictionary size and equal-or-smaller match-finder table memory:
 
 | Level | dict_size | Hash table | W (slog) | hlog (slots) | hash_bits (rows) |
 | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -54,7 +54,9 @@ Each level uses the smallest chain width W (8, 16, or 32) that beats libzstd 1.6
 | **-14** | 4 MiB | 32 MiB | 32 (5) | 22 | 17 (131,072) |
 | **-15** *(default)* | 4 MiB | 64 MiB | 32 (5) | 23 | 18 (262,144) |
 
-### Raw DEFLATE (--deflate: dict_size=32 KiB, N=4, max_match_len=258, block_size=128 KiB, M=32, K=3)
+### Raw DEFLATE (--deflate)
+
+Shared defaults: dict_size=32 KiB, N=4, max_match_len=258, block_size=128 KiB, M=32, K=3.
 
 | Level | dict_size | Hash table | W (slog) | hlog | hash_bits (rows) |
 | :---: | :---: | :---: | :---: | :---: | :---: |

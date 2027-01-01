@@ -29,7 +29,9 @@ find_matches_reference(mf)
   3. Only the outermost layer's returned `skip_len` controls the driver loop. When `skip_len != 0`, `mf.insert_span(curpos + 1, stop)` propagates through every layer (`skip_insert_` decides independently per layer whether skipped positions are indexed without searching), and `curpos` advances over `[curpos + 1 .. curpos + skip_len)`.
   4. `mf.on_end()` propagates down to flush and score the remaining DP block(s).
 
-## **2. Match Finders ([`research/engine/opt-mf.hpp`](../research/engine/opt-mf.hpp))**
+## **2. Match Finders**
+
+Implementation: [`research/engine/opt-mf.hpp`](../research/engine/opt-mf.hpp).
 
 Both match finders hash the first `min_match_len_` bytes via `load_u64(cur_ptr) & hash_mask_` and Fibonacci multiplication `(x * hash_const_) >> hash_shift_`, inspect at most `max_w_` (`W`) steps, and stop early on `INVALID_POS` or `curpos - match_pos >= dictsize_`. Only strictly improving lengths (`match_len > best_match_len`) are emitted to `Stats::on_match()` and `NextLayer::on_match()` (which forwards to `ParserMatchStats::on_match()` and `OptimalParser::on_match()`).
 
@@ -43,7 +45,9 @@ Both match finders hash the first `min_match_len_` bytes via `load_u64(cur_ptr) 
   * Because positions strictly decrease along downward paths, distances strictly increase and improving `match_len > best_match_len` matches are emitted naturally in strict Pareto order (no Stage-1 tag filter; `tag_size = 0`).
   * When `match_len == max_match_len_` or `skip_len != 0`, `match_pos` is spliced out by adopting both of its subtrees. When `skip_match_len < max_match_len`, this intentionally relaxes BST ordering past byte `skip_match_len` for speed while preserving the max-heap invariant and match validity.
 
-## **3. Optimal Parser & Adaptive Price Model ([`research/engine/opt-parser.hpp`](../research/engine/opt-parser.hpp), [`research/engine/encoder.hpp`](../research/engine/encoder.hpp))**
+## **3. Optimal Parser & Adaptive Price Model**
+
+Implementation: [`research/engine/opt-parser.hpp`](../research/engine/opt-parser.hpp), [`research/engine/encoder.hpp`](../research/engine/encoder.hpp).
 
 * **`NullParser<Stats>`**: minimal no-op parser for match-finder-only benchmarking and unit tests.
 * **`OptimalParser<PriceModel, Stats>`**:
@@ -60,7 +64,9 @@ Both match finders hash the first `min_match_len_` bytes via `load_u64(cur_ptr) 
   * Adaptive 4-alphabet RFC 8878 Zstd cost model (`BIT_SCALE = 256`): Literals (`256`, Huffman cap 11 bits + 8-bit raw-literals fallback), Literal Lengths (`36`, Table 6), Match Lengths (`53`, Table 7), and Offsets (`2..31`, `offBase = dist + 3`, no repcodes). Seeded for Block 0 from RFC 8878 predefined default FSE weights and decayed by `freq_divisor` between blocks.
   * `ZstdBackendModel` wraps `ZstdPriceModel` for identical DP decisions and encodes each block incrementally inside `end_block()` via `ZstdBlockEncoder` and the extracted `lib/3rd-party/libzstd/` entropy core (`bzs_encode_block()`, ~632 KiB fixed state, persistent inter-block Huffman/FSE repeat tables, zero full-file sequence buffer, zero input window buffer, no repcodes).
 
-## **4. Telemetry & Verification Hooks ([`research/stats.hpp`](../research/stats.hpp))**
+## **4. Telemetry & Verification Hooks**
+
+Implementation: [`research/stats.hpp`](../research/stats.hpp).
 
 * `Stats` (`MatchFinderStats`) and parser-level stats (`ParserMatchStats`, or the no-op `GlobalStats` stub) are template parameters so statistics collection compiles away when stubbed. [`research/main.cpp`](../research/main.cpp) wires `MatchFinderStats` into every match-finder layer and `ParserMatchStats` into `OptimalParser`.
 * `MatchFinderStats` records slot outcomes (`in_dict`, `empty`, `out_of_dict`), Stage-1 tag match histograms, candidate false positives and Pareto drops, per-way (`0 .. W-1`) breakdown, match-length histograms, and a streaming FNV-1a hash (`matches_hash`) over all `(curpos, match_pos, match_len)` emissions for regression checking and future cross-verification against optimized kernels.
@@ -83,7 +89,7 @@ Both match finders hash the first `min_match_len_` bytes via `load_u64(cur_ptr) 
 * **Optimal Parser (`OptimalParser`)**: Any match transitions that extend past `filesize` (the end of the final block `block_size_cur_`) land in the `overrun_` tail of `dp_`. Because `walk_optimal_path()` starts its backward traversal strictly at `cur = block_size_cur_`, transitions past the end of the file are never selected and do not corrupt the encoded token stream or block cost.
 * **Match Finder Statistics (`MatchFinderStats`)**: Pseudo-random padding minimizes the probability of spurious matches past the end of the file and avoids distorting the statistics.
 
-## **2. Interaction of Unclamped Matches (`overrun`) and Skipping (`-s`) Across Block Boundaries**
+## **2. Unclamped Matches & Skipping Across Blocks**
 
 ### **Mechanism**
 
@@ -98,7 +104,7 @@ Both match finders hash the first `min_match_len_` bytes via `load_u64(cur_ptr) 
   3. The gap-filling loop `while (next_idx_ < idx) push_literal(next_idx_++);` then fills the skipped prefix of the new block `[block_end_ .. curpos + match_len)` exclusively with literals.
 * This is a known consequence of combining block-local DP, unclamped `overrun` relaxation, and match-finder skipping without splitting or re-emitting cross-block matches.
 
-## **3. Fixed-Length Match Layers (`min_match_len == max_match_len`) and `-s`**
+## **3. Fixed-Length Match Layers and `-s`**
 
 ### **Mechanism**
 
@@ -115,7 +121,7 @@ if (match_len >= skip_match_len_) {
 * When a fixed-length layer is nested inside a longer layer, its returned `skip_len` is ignored by the outer layer, so setting `skip_match_len = max_match_len` on junior layers acts purely as an early break after the first match without skipping positions in the outer driver.
 * Conversely, if a fixed-length layer is explicitly run with `-s-` (`skip_match_len = UINT32_MAX`), it does not break early and continues inspecting the remaining chain steps in `head_`/`prev_` even though no subsequent candidate can satisfy `match_len > best_match_len`.
 
-## **4. `max_w_ == 0` Traversal in Nested `MatchFinder` Chains**
+## **4. `max_w_ == 0` Traversal**
 
 ### **Convention**
 
