@@ -157,13 +157,13 @@ void test_status_and_defaults() {
     assert(def.isa == BULATLZ_ISA_AUTO);
     assert(def.dict_size == 32768u);
     assert(def.block_size == 131072u);
-    assert(def.min_match_len == 4u);
+    assert(def.min_match_len == 3u);
     assert(def.max_match_len == 258u);
     assert(def.chain_len == 8u);
     assert(def.fast_match_len == 32u);
     assert(def.parser_k == 3u);
     assert(def.content_checksum == 0u);
-    assert(def.ht3_bits == 0u);
+    assert(def.ht3_bits == 13u);
 
     const bulatlz::Params zdef = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
     {
@@ -293,13 +293,13 @@ void test_status_and_defaults() {
                 assert(p.chain_len == e.chain);
                 assert(p.hash_bits == e.hash_bits);
                 assert(((uint64_t{1} << p.hash_bits) * p.chain_len * 8u) == e.table_bytes);
-                assert(p.min_match_len == 4u);
+                assert(p.min_match_len == 3u);
                 assert(p.max_match_len == 258u);
                 assert(p.block_size == 131072u);
                 assert(p.fast_match_len == 32u);
                 assert(p.parser_k == 3u);
                 assert(p.content_checksum == 0u);
-                assert(p.ht3_bits == 0u);
+                assert(p.ht3_bits == 13u);
             }
         }
     }
@@ -327,26 +327,28 @@ void test_status_and_defaults() {
         const bulatlz::Params z8_2m = bulatlz::level_params(BULATLZ_CODEC_ZSTD, 8, 2u << 20);
         assert(z8_2m.dict_size == (2u << 20) && z8_2m.hash_bits == 16u && z8_2m.ht3_bits == 14u);
 
-        struct Ht3Threshold { uint64_t sz; uint32_t exp_bits; };
+        struct Ht3Threshold { uint64_t sz; uint32_t exp_zstd; uint32_t exp_deflate; };
         const Ht3Threshold ht3_cases[] = {
-            {0u, 1u}, {1u, 10u}, {1024u, 10u}, {1025u, 11u}, {2048u, 11u}, {2049u, 12u},
-            {4096u, 12u}, {4097u, 13u}, {8192u, 13u}, {8193u, 14u}, {16383u, 14u},
-            {16384u, 14u}, {100000u, 14u}, {BULATLZ_CONTENTSIZE_UNKNOWN, 14u},
+            {0u, 1u, 1u}, {1u, 10u, 10u}, {1024u, 10u, 10u}, {1025u, 11u, 11u}, {2048u, 11u, 11u},
+            {2049u, 12u, 12u}, {4096u, 12u, 12u}, {4097u, 13u, 13u}, {8192u, 13u, 13u},
+            {8193u, 14u, 13u}, {16383u, 14u, 13u}, {16384u, 14u, 13u}, {100000u, 14u, 13u},
+            {BULATLZ_CONTENTSIZE_UNKNOWN, 14u, 13u},
         };
         for (size_t i = 0u; i < sizeof(ht3_cases) / sizeof(ht3_cases[0]); ++i) {
-            assert(bulatlz::level_params(BULATLZ_CODEC_ZSTD, 8, ht3_cases[i].sz).ht3_bits == ht3_cases[i].exp_bits);
-            assert(bulatlz::level_params(BULATLZ_CODEC_ZSTD, 15, ht3_cases[i].sz).ht3_bits == ht3_cases[i].exp_bits);
-            assert(bulatlz::level_params(BULATLZ_CODEC_DEFLATE, 15, ht3_cases[i].sz).ht3_bits == 0u);
+            assert(bulatlz::level_params(BULATLZ_CODEC_ZSTD, 8, ht3_cases[i].sz).ht3_bits == ht3_cases[i].exp_zstd);
+            assert(bulatlz::level_params(BULATLZ_CODEC_ZSTD, 15, ht3_cases[i].sz).ht3_bits == ht3_cases[i].exp_zstd);
+            assert(bulatlz::level_params(BULATLZ_CODEC_DEFLATE, 8, ht3_cases[i].sz).ht3_bits == ht3_cases[i].exp_deflate);
+            assert(bulatlz::level_params(BULATLZ_CODEC_DEFLATE, 15, ht3_cases[i].sz).ht3_bits == ht3_cases[i].exp_deflate);
         }
 
         const bulatlz::Params d0 = bulatlz::level_params(BULATLZ_CODEC_DEFLATE, 15, 0u);
-        assert(d0.dict_size == 1u && d0.hash_bits == 1u && d0.ht3_bits == 0u);
+        assert(d0.dict_size == 1u && d0.hash_bits == 1u && d0.ht3_bits == 1u);
 
         const bulatlz::Params d4k = bulatlz::level_params(BULATLZ_CODEC_DEFLATE, 15, 4096u);
-        assert(d4k.dict_size == 4096u && d4k.hash_bits == 8u && d4k.ht3_bits == 0u);
+        assert(d4k.dict_size == 4096u && d4k.hash_bits == 8u && d4k.ht3_bits == 12u);
 
         const bulatlz::Params d32k = bulatlz::level_params(BULATLZ_CODEC_DEFLATE, 15, 32768u);
-        assert(d32k.dict_size == 32768u && d32k.hash_bits == 11u && d32k.ht3_bits == 0u);
+        assert(d32k.dict_size == 32768u && d32k.hash_bits == 11u && d32k.ht3_bits == 13u);
     }
 
     // compress_bound() and overflow guards
@@ -677,12 +679,16 @@ void test_error_codes(bool has_v3) {
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.pass = BULATLZ_PASS_CANDIDATES; p.ht3_bits = 25u; });
         expect_invalid_param(BULATLZ_CODEC_ZSTD,    [](bulatlz::Params& p) { p.pass = BULATLZ_PASS_MATCHES; p.ht3_bits = 25u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.content_checksum = 1u; });
-        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.ht3_bits = 1u; });
-        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.ht3_bits = 14u; });
-        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.pass = BULATLZ_PASS_CANDIDATES; p.ht3_bits = 14u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.ht3_bits = 25u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.ht3_bits = UINT32_MAX; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.min_match_len = 4u; p.ht3_bits = 25u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.min_match_len = 5u; p.ht3_bits = 25u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.pass = BULATLZ_PASS_CANDIDATES; p.ht3_bits = 25u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.pass = BULATLZ_PASS_MATCHES; p.ht3_bits = 25u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.pass = 5u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.pass = UINT32_MAX; });
-        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.min_match_len = 3u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.min_match_len = 2u; });
+        expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.min_match_len = 6u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.chain_len = 12u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.fast_match_len = 48u; });
         expect_invalid_param(BULATLZ_CODEC_DEFLATE, [](bulatlz::Params& p) { p.parser_k = 1u; });
@@ -718,10 +724,21 @@ void test_error_codes(bool has_v3) {
             bulatlz::Params dp = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
             dp.hash_bits       = 1u;
             dp.max_match_len   = UINT32_MAX;
+            // DEFLATE N=3 uses Pass 1 N=4 (2 GiB limit)
+            assert(dp.min_match_len == 3u);
             assert(cctx.prepare(dp, d_max) == BULATLZ_OK);
             assert(cctx.prepare(dp, d_max + 1u) == BULATLZ_ERR_SRC_TOO_LARGE);
             assert(std::strlen(cctx.error_message()) > 0u);
 
+            dp.min_match_len = 4u;
+            assert(cctx.prepare(dp, d_max) == BULATLZ_OK);
+            assert(cctx.prepare(dp, d_max + 1u) == BULATLZ_ERR_SRC_TOO_LARGE);
+
+            dp.min_match_len = 5u;
+            assert(cctx.prepare(dp, z_max) == BULATLZ_OK);
+            assert(cctx.prepare(dp, z_max + 1u) == BULATLZ_ERR_SRC_TOO_LARGE);
+
+            dp.min_match_len  = 3u;
             dp.fast_match_len = 64u;
             assert(cctx.prepare(dp, d_max) == BULATLZ_OK);
             assert(cctx.prepare(dp, d_max + 1u) == BULATLZ_ERR_SRC_TOO_LARGE);
@@ -913,7 +930,9 @@ void test_error_codes(bool has_v3) {
 
             // 5) SRC_TOO_LARGE on a single chunk preserves ACTIVE session intact
             assert(mctx.compress_begin(p) == BULATLZ_OK);
-            const size_t too_big_src = (p.min_match_len == 4u)
+            const bool   uses_p1_n4  = (p.min_match_len == 4u)
+                                    || (codec == BULATLZ_CODEC_DEFLATE && p.min_match_len == 3u);
+            const size_t too_big_src = uses_p1_n4
                                            ? ((size_t{1u} << 31) + 1u)
                                            : static_cast<size_t>(UINT32_MAX);
             assert(mctx.compress_chunk(buf.data(), 0u, too_big_src, ov, dst.data(), dst_cap, sz, BULATLZ_END_FINISH)
@@ -972,15 +991,20 @@ void test_diagnostic_passes_and_telemetry() {
     bulatlz::Compressor cctx;
     bulatlz::Stats      s1{}, s2{}, s3{}, s4{};
 
-    // Pass 1 (dst == nullptr, out_size == nullptr allowed)
+    // Pass 1 (dst == nullptr, out_size == nullptr allowed; DEFLATE N=3 uses Pass 1 N=4, D=2)
     p.pass = BULATLZ_PASS_CANDIDATES;
     assert(bulatlz_compress(cctx.raw(), &p, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &s1)
            == BULATLZ_OK);
-    assert(s1.positions == payload.size() - p.min_match_len);
+    assert(s1.positions == payload.size() - 4u);
     assert(s1.batches > 0u);
     assert(s1.candidates > 0u);
     assert(s1.matches == 0u);
     assert(s1.blocks == 0u);
+    {
+        bulatlz::CctxInfo dinfo{};
+        assert(cctx.get_info(dinfo) == BULATLZ_OK);
+        assert(dinfo.pass1_prefetch == 2u && dinfo.ht3_bits == 0u && dinfo.ht3_table_bytes == 0u);
+    }
 
     // Pass 2 (positions and candidates match Pass 1 exactly)
     p.pass = BULATLZ_PASS_MATCHES;
@@ -990,8 +1014,34 @@ void test_diagnostic_passes_and_telemetry() {
     assert(s2.candidates == s1.candidates);
     assert(s2.matches > 0u);
     assert(s2.blocks == 0u);
+    {
+        bulatlz::CctxInfo dinfo{};
+        assert(cctx.get_info(dinfo) == BULATLZ_OK);
+        assert(dinfo.pass1_prefetch == 2u && dinfo.ht3_bits == 0u && dinfo.ht3_table_bytes == 0u);
+    }
 
-    // Pass 3 (large dict > 32 KiB allowed in pass 1..3)
+    // DEFLATE N=4 shares identical Pass 1/2 output with DEFLATE N=3; N=5 switches to Pass 1 N=5 (D=64)
+    {
+        bulatlz::Params dp4 = p;
+        dp4.min_match_len   = 4u;
+        bulatlz::Stats ds2_n4{};
+        assert(bulatlz_compress(cctx.raw(), &dp4, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &ds2_n4)
+               == BULATLZ_OK);
+        assert(ds2_n4.positions == s2.positions);
+        assert(ds2_n4.candidates == s2.candidates);
+        assert(ds2_n4.matches == s2.matches);
+
+        bulatlz::Params dp5 = p;
+        dp5.min_match_len   = 5u;
+        bulatlz::Stats ds2_n5{};
+        assert(bulatlz_compress(cctx.raw(), &dp5, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &ds2_n5)
+               == BULATLZ_OK);
+        assert(ds2_n5.positions == payload.size() - 5u);
+        bulatlz::CctxInfo dinfo{};
+        assert(cctx.get_info(dinfo) == BULATLZ_OK && dinfo.pass1_prefetch == 64u);
+    }
+
+    // Pass 3 (large dict > 32 KiB allowed in pass 1..3; ht3_bits=13 = 64 KiB active)
     p.pass      = BULATLZ_PASS_PARSE;
     p.dict_size = 65536u;
     assert(bulatlz_compress(cctx.raw(), &p, padded.data(), payload.size(), ov, nullptr, 0u, nullptr, &s3)
@@ -1002,6 +1052,11 @@ void test_diagnostic_passes_and_telemetry() {
     assert(s3.estimated_cost > 0u);
     assert(s3.cost_bit_scale == 256u);
     assert(s3.compressed_size == 0u);
+    {
+        bulatlz::CctxInfo dinfo{};
+        assert(cctx.get_info(dinfo) == BULATLZ_OK);
+        assert(dinfo.pass1_prefetch == 2u && dinfo.ht3_bits == 13u && dinfo.ht3_table_bytes == 65536u);
+    }
 
     // Pass 4 with telemetry
     p.pass      = BULATLZ_PASS_ENCODE;
@@ -1019,7 +1074,7 @@ void test_diagnostic_passes_and_telemetry() {
     {
         bulatlz::CctxInfo dinfo{};
         assert(cctx.get_info(dinfo) == BULATLZ_OK);
-        assert(dinfo.ht3_bits == 0u && dinfo.ht3_table_bytes == 0u);
+        assert(dinfo.pass1_prefetch == 2u && dinfo.ht3_bits == 13u && dinfo.ht3_table_bytes == 65536u);
     }
 
     // Zstd Pass 1..4 on the same reused cctx (incl. ht3_bits/ht3_table_bytes telemetry across passes & N=3/4/5)
@@ -1045,32 +1100,39 @@ void test_diagnostic_passes_and_telemetry() {
                 assert(cctx.prepare(kp, payload.size()) == BULATLZ_OK);
             }
         }
-        bulatlz::Params zcustom = zp;
-        zcustom.ht3_bits        = 0u;
-        assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 14u && zinfo.ht3_table_bytes == 131072u);
+        // Zero-init ht3_bits resolves to 14 (128 KiB Zstd) / 13 (64 KiB DEFLATE); explicit ht3_bits=16 reports 512 KiB;
+        // inactive (N=4/5 or pass<3) accepts 24 and reports 0 for both codecs
+        for (bulatlz_codec codec : {BULATLZ_CODEC_DEFLATE, BULATLZ_CODEC_ZSTD}) {
+            const uint32_t exp_def = (codec == BULATLZ_CODEC_ZSTD) ? 14u : 13u;
+            bulatlz::Params ccustom = (codec == BULATLZ_CODEC_ZSTD) ? zp : p;
+            ccustom.pass            = BULATLZ_PASS_PARSE;
+            ccustom.ht3_bits        = 0u;
+            assert(cctx.prepare(ccustom, payload.size()) == BULATLZ_OK);
+            assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == exp_def
+                   && zinfo.ht3_table_bytes == (uint64_t{8} << exp_def));
 
-        zcustom.ht3_bits = 16u;
-        assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 16u && zinfo.ht3_table_bytes == 524288u);
+            ccustom.ht3_bits = 16u;
+            assert(cctx.prepare(ccustom, payload.size()) == BULATLZ_OK);
+            assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 16u && zinfo.ht3_table_bytes == 524288u);
 
-        zcustom.ht3_bits = 24u;
-        zcustom.pass     = BULATLZ_PASS_CANDIDATES;
-        assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
+            ccustom.ht3_bits = 24u;
+            ccustom.pass     = BULATLZ_PASS_CANDIDATES;
+            assert(cctx.prepare(ccustom, payload.size()) == BULATLZ_OK);
+            assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
 
-        zcustom.pass = BULATLZ_PASS_MATCHES;
-        assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
+            ccustom.pass = BULATLZ_PASS_MATCHES;
+            assert(cctx.prepare(ccustom, payload.size()) == BULATLZ_OK);
+            assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
 
-        zcustom.pass          = BULATLZ_PASS_ENCODE;
-        zcustom.min_match_len = 4u;
-        assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
+            ccustom.pass          = BULATLZ_PASS_ENCODE;
+            ccustom.min_match_len = 4u;
+            assert(cctx.prepare(ccustom, payload.size()) == BULATLZ_OK);
+            assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
 
-        zcustom.min_match_len = 5u;
-        assert(cctx.prepare(zcustom, payload.size()) == BULATLZ_OK);
-        assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
+            ccustom.min_match_len = 5u;
+            assert(cctx.prepare(ccustom, payload.size()) == BULATLZ_OK);
+            assert(cctx.get_info(zinfo) == BULATLZ_OK && zinfo.ht3_bits == 0u && zinfo.ht3_table_bytes == 0u);
+        }
     }
 
     bulatlz::Stats zs1{}, zs2{}, zs3{}, zs4{};
@@ -1151,7 +1213,9 @@ void test_diagnostic_passes_and_telemetry() {
         std::vector<uint8_t> buf = make_text_like(pref_sz + src_sz, (codec == BULATLZ_CODEC_ZSTD) ? 1111u : 2222u);
         buf.resize(pref_sz + src_sz + rec_ov, 0x55u);
 
-        const uint32_t pass1_n = (pp.min_match_len == 3u) ? 5u : pp.min_match_len;
+        const uint32_t pass1_n = (pp.min_match_len == 3u)
+                                     ? ((codec == BULATLZ_CODEC_ZSTD) ? 5u : 4u)
+                                     : pp.min_match_len;
         bulatlz::Stats ps1{}, ps2{}, ps3{};
         pp.pass = BULATLZ_PASS_CANDIDATES;
         assert(cctx.compress_begin(pp, src_sz, BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
@@ -1191,11 +1255,7 @@ void test_diagnostic_passes_and_telemetry() {
         assert(fi.hash_bits == fp.hash_bits);
         assert(fi.hash_table_rows == (uint64_t{1} << fp.hash_bits));
         assert(fi.hash_table_bytes == fi.hash_table_rows * static_cast<uint64_t>(fp.chain_len) * 8u);
-        if (codec == BULATLZ_CODEC_ZSTD) {
-            assert(fi.ht3_bits == fp.ht3_bits && fi.ht3_table_bytes == (uint64_t{8} << fp.ht3_bits));
-        } else {
-            assert(fi.ht3_bits == 0u && fi.ht3_table_bytes == 0u);
-        }
+        assert(fi.ht3_bits == fp.ht3_bits && fi.ht3_table_bytes == (uint64_t{8} << fp.ht3_bits));
         std::vector<uint8_t> edst(bulatlz::compress_bound(fp, 0u));
         size_t               eout = 0u;
         assert(empty_ctx.compress_chunk(nullptr, 0u, 0u, 0u, edst.data(), edst.size(), eout, BULATLZ_END_FINISH)

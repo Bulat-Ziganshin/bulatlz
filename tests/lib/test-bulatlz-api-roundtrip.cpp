@@ -11,7 +11,7 @@
 //                                                cross-codec workspace reuse, incremental hashtable & ht3 buffer zeroing/lifecycle
 //   - test_overrun_parity_and_short_matches    : bit-exact parity across src_overrun 0..128/SIZE_MAX and padding fills,
 //                                                C++ no-overrun overloads, short-buffer (7..64 B) match finding,
-//                                                Zstd N=3 inline 3/4-byte short-match (incl. ht3_bits 1/10/18 tail parity) vs N=4/5, dict=1
+//                                                Zstd & DEFLATE N=3 inline 3/4-byte short-match (incl. ht3_bits 1/10/18 tail parity) vs N=4/5, dict=1
 
 #include <algorithm>
 #include <cassert>
@@ -106,10 +106,10 @@ void test_deflate_roundtrip_and_matrix() {
         }
     }
 
-    // 5. Parameter matrix: N in {4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {0(auto), 2, 3, 4, 5} (all K bit-identical)
+    // 5. Parameter matrix: N in {3, 4, 5}, W in {8, 16, 32}, M in {32, 64}, K in {0(auto), 2, 3, 4, 5} (all K bit-identical)
     {
         std::vector<uint8_t> payload = make_text_like(96u * 1024u, 2026u);
-        for (uint32_t N : {4u, 5u}) {
+        for (uint32_t N : {3u, 4u, 5u}) {
             for (uint32_t W : {8u, 16u, 32u}) {
                 for (uint32_t M : {32u, 64u}) {
                     std::vector<uint8_t> ref_stream;
@@ -337,7 +337,8 @@ void test_zero_init_defaults_and_level_roundtrip() {
     bulatlz::Compressor comp;
     assert(comp.valid());
 
-    // 1. Zero-initialized params resolve to N=3 (Pass 1 N=5, D=64/32) for Zstd and N=4 (D=2) for DEFLATE
+    // 1. Zero-initialized params resolve to N=3 (Pass 1 N=5, D=64/32, ht3=128 KiB) for Zstd
+    //    and N=3 (Pass 1 N=4, D=2, ht3=64 KiB) for DEFLATE
     {
         bulatlz::CctxInfo info{};
 
@@ -368,7 +369,7 @@ void test_zero_init_defaults_and_level_roundtrip() {
         assert(comp.get_info(info) == BULATLZ_OK);
         assert(info.pass1_prefetch == 2u);
         assert(info.hash_table_bytes == 131072u);
-        assert(info.ht3_bits == 0u && info.ht3_table_bytes == 0u);
+        assert(info.ht3_bits == 13u && info.ht3_table_bytes == 65536u);
     }
 
     // 2. Empty input via level_params uses minimal 512 B table (not 64 MiB), and a fresh
@@ -392,7 +393,7 @@ void test_zero_init_defaults_and_level_roundtrip() {
 #endif
         } else {
             assert(info.pass1_prefetch == 2u);
-            assert(info.ht3_bits == 0u && info.ht3_table_bytes == 0u);
+            assert(info.ht3_bits == 1u && info.ht3_table_bytes == 16u);
 #ifdef BULATLZ_HAS_ZLIB
             verify_inflate(dst.data(), out_size, {});
 #endif
@@ -444,7 +445,8 @@ void test_zero_init_defaults_and_level_roundtrip() {
                     verify_zstd_decompress(dst.data(), out_sz, payload);
 #endif
                 } else {
-                    assert(info.pass1_prefetch == 2u && info.ht3_bits == 0u && info.ht3_table_bytes == 0u);
+                    assert(info.pass1_prefetch == 2u);
+                    assert(info.ht3_bits == p.ht3_bits && info.ht3_table_bytes == (uint64_t{8} << p.ht3_bits));
 #ifdef BULATLZ_HAS_ZLIB
                     verify_inflate(dst.data(), out_sz, payload);
 #endif
@@ -687,24 +689,77 @@ void test_cctx_reuse_and_error_recovery() {
             assert(sz == ref18.size() && std::memcmp(out.data(), ref18.data(), sz) == 0);
         }
 
-        // N=3 (ht3_bits=18) -> N=5 (ht3_bits=18) -> N=3 (ht3_bits=18) and N=3 -> DEFLATE -> N=3
+        // N=3 (ht3_bits=18) -> N=5 (ht3_bits=18) -> N=3 (ht3_bits=18) and N=3 -> DEFLATE N=4/N=3 -> N=3
         bulatlz::Params zp5 = make_zp(18u);
         zp5.min_match_len   = 5u;
         assert(c.compress(zp5, padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
         assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 0u && inf.ht3_table_bytes == 0u);
         assert_eq(make_zp(18u), ref18);
 
-        bulatlz::Params dfp = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
-        dfp.hash_bits       = 10u;
-        assert(c.compress(dfp, padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
+        bulatlz::Params dfp4 = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
+        dfp4.hash_bits       = 10u;
+        dfp4.min_match_len   = 4u;
+        assert(c.compress(dfp4, padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
         assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 0u && inf.ht3_table_bytes == 0u);
         assert_eq(make_zp(18u), ref18);
 
-        // Partial ht3 zeroing (prepare 14) -> DEFLATE on shared workspace -> Zstd 18 must zero tail [128 KiB..2 MiB)
+        // Partial ht3 zeroing (prepare 14) -> DEFLATE N=4 on shared workspace -> Zstd 18 must zero tail [128 KiB..2 MiB)
         assert(c.prepare(make_zp(14u), payload.size()) == BULATLZ_OK);
-        assert(c.compress(dfp, padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
+        assert(c.compress(dfp4, padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
         assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 0u && inf.ht3_table_bytes == 0u);
         assert_eq(make_zp(18u), ref18);
+
+        // Cross-codec active ht3 sharing: Zstd (ht3_bits=18) <-> DEFLATE N=3 (ht3_bits=13/16/18) + DEFLATE ht3_bits=24
+        {
+            bulatlz::Params dfp3 = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
+            dfp3.hash_bits       = 10u;
+            dfp3.block_size      = 16384u;
+            auto make_dp = [&](uint32_t bits) {
+                bulatlz::Params q = dfp3;
+                q.ht3_bits        = bits;
+                return q;
+            };
+            auto fresh_def = [&](uint32_t bits) {
+                bulatlz::Compressor  fc;
+                std::vector<uint8_t> dout(bulatlz::compress_bound(dfp3, payload.size()));
+                size_t               dsz = 0u;
+                assert(fc.compress(make_dp(bits), padded.data(), payload.size(), ov, dout.data(), dout.size(), dsz)
+                       == BULATLZ_OK);
+                dout.resize(dsz);
+#ifdef BULATLZ_HAS_ZLIB
+                verify_inflate(dout.data(), dout.size(), payload);
+#endif
+                return dout;
+            };
+            const std::vector<uint8_t> dref1  = fresh_def(1u);
+            const std::vector<uint8_t> dref13 = fresh_def(13u);
+            const std::vector<uint8_t> dref18 = fresh_def(18u);
+            assert(dref1 != dref18);
+
+            assert(c.compress(make_dp(13u), padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
+            assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 13u && inf.ht3_table_bytes == 65536u);
+            assert(sz == dref13.size() && std::memcmp(out.data(), dref13.data(), sz) == 0);
+            assert_eq(make_zp(18u), ref18);
+            assert(c.compress(make_dp(18u), padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
+            assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 18u && inf.ht3_table_bytes == (2ULL << 20));
+            assert(sz == dref18.size() && std::memcmp(out.data(), dref18.data(), sz) == 0);
+            assert(c.compress(make_dp(1u), padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
+            assert(sz == dref1.size() && std::memcmp(out.data(), dref1.data(), sz) == 0);
+            assert(c.compress(make_dp(18u), nullptr, 0u, 0u, out.data(), out.size(), sz) == BULATLZ_OK && sz == 2u);
+            assert(c.compress(make_dp(18u), padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
+            assert(sz == dref18.size() && std::memcmp(out.data(), dref18.data(), sz) == 0);
+            assert_eq(make_zp(18u), ref18);
+
+            const std::vector<uint8_t> slice(payload.begin(), payload.begin() + 8192);
+            bulatlz::Compressor        cd24;
+            std::vector<uint8_t>       dd24(bulatlz::compress_bound(dfp3, slice.size()));
+            size_t                     dsz24 = 0u;
+            assert(cd24.compress(make_dp(24u), slice.data(), slice.size(), dd24.data(), dd24.size(), dsz24) == BULATLZ_OK);
+            assert(cd24.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 24u && inf.ht3_table_bytes == (128ULL << 20));
+#ifdef BULATLZ_HAS_ZLIB
+            verify_inflate(dd24.data(), dsz24, slice);
+#endif
+        }
 
         // Max public API ht3_bits=24 (128 MiB) round-trip on 8 KiB slice
         {
@@ -735,9 +790,6 @@ void test_overrun_parity_and_short_matches() {
 
         for (size_t ci = 0u; ci < 2u; ++ci) {
             for (uint32_t N : {3u, 4u, 5u}) {
-                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && N == 3u) {
-                    continue;
-                }
                 for (uint32_t W : {8u, 16u, 32u}) {
                     for (uint32_t M : {32u, 64u}) {
                         bulatlz::Params p = bulatlz::default_params(codecs[ci]);
@@ -1052,6 +1104,81 @@ void test_overrun_parity_and_short_matches() {
 #ifdef BULATLZ_HAS_LIBZSTD_DECODER
             verify_zstd_decompress(dst_d1.data(), sz_d1, payload);
 #endif
+
+            // DEFLATE Pass 3 dispatch: N=3 uses Pass 1 (N=4) + inline ht3 (3/4B), while N=4/N=5 use pure Pass 3
+            {
+                bulatlz::Params dp = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
+                assert(dp.min_match_len == 3u && dp.ht3_bits == 13u);
+                const size_t         dbound = bulatlz::compress_bound(dp, payload.size());
+                std::vector<uint8_t> d0(dbound), d128(dbound), d4(dbound), d5(dbound), dd1(dbound);
+                size_t               dsz0 = 0u, dsz4 = 0u, dsz5 = 0u, dsz1 = 0u;
+                bulatlz::Stats       dst0{}, dst4{}, dst5{}, dst1{};
+
+                assert(comp.compress(dp, payload.data(), payload.size(), d0.data(), d0.size(), dsz0, &dst0) == BULATLZ_OK);
+                assert(dst0.match_tokens > 0u && dsz0 < payload.size());
+                if (pi == 0u) {
+                    assert(dst0.matches > 0u); // Pass 1 N=4 finds 4-byte repeats
+                } else {
+                    assert(dst0.matches == 0u); // Pure 3-byte repeats come strictly from ht3
+                }
+#ifdef BULATLZ_HAS_ZLIB
+                verify_inflate(d0.data(), dsz0, payload);
+#endif
+                // Bit-exact parity between src_overrun == 0 and 128 across padding fills
+                for (size_t fi = 0u; fi < 3u; ++fi) {
+                    std::memset(padded.data() + payload.size(), pad_fills[fi], 128u);
+                    size_t         dsz128 = 0u;
+                    bulatlz::Stats dst128{};
+                    assert(comp.compress(dp, padded.data(), payload.size(), 128u, d128.data(), d128.size(), dsz128, &dst128)
+                           == BULATLZ_OK);
+                    assert(dsz128 == dsz0 && std::memcmp(d128.data(), d0.data(), dsz0) == 0);
+                    assert(dst128.matches == dst0.matches && dst128.match_tokens == dst0.match_tokens);
+                }
+                // N=4 uses Pass 1 (N=4) + pure Pass 3: finds 4B repeats on payload_34, zero on payload_3only
+                bulatlz::Params dp4 = dp;
+                dp4.min_match_len   = 4u;
+                assert(comp.compress(dp4, payload.data(), payload.size(), d4.data(), d4.size(), dsz4, &dst4) == BULATLZ_OK);
+                if (pi == 0u) {
+                    assert(dst4.matches == dst0.matches && dst4.match_tokens > 0u && dst0.match_tokens > dst4.match_tokens);
+                    assert(dsz0 < dsz4);
+                } else {
+                    assert(dst4.matches == 0u && dst4.match_tokens == 0u);
+                }
+#ifdef BULATLZ_HAS_ZLIB
+                verify_inflate(d4.data(), dsz4, payload);
+#endif
+                // N=5: zero >= 5-byte repeats
+                bulatlz::Params dp5 = dp;
+                dp5.min_match_len   = 5u;
+                assert(comp.compress(dp5, payload.data(), payload.size(), d5.data(), d5.size(), dsz5, &dst5) == BULATLZ_OK);
+                assert(dst5.matches == 0u && dst5.match_tokens == 0u);
+#ifdef BULATLZ_HAS_ZLIB
+                verify_inflate(d5.data(), dsz5, payload);
+#endif
+                // Switching back to DEFLATE N=3 stays bit-exact; dynamic ht3_bits {1, 10, 18} ov=0 == ov=128
+                for (uint32_t hb3 : {1u, 10u, 13u, 18u}) {
+                    bulatlz::Params dh = dp;
+                    dh.ht3_bits        = hb3;
+                    size_t s0 = 0u, s128 = 0u;
+                    assert(comp.compress(dh, payload.data(), payload.size(), d4.data(), d4.size(), s0) == BULATLZ_OK);
+                    assert(comp.compress(dh, padded.data(), payload.size(), 128u, d128.data(), d128.size(), s128) == BULATLZ_OK);
+                    assert(s0 == s128 && std::memcmp(d4.data(), d128.data(), s0) == 0);
+                    if (hb3 == 13u) {
+                        assert(s0 == dsz0 && std::memcmp(d4.data(), d0.data(), dsz0) == 0);
+                    }
+#ifdef BULATLZ_HAS_ZLIB
+                    verify_inflate(d4.data(), s0, payload);
+#endif
+                }
+                // dict_size == 1 disables both Pass 1 and ht3 short matches
+                bulatlz::Params dp1 = dp;
+                dp1.dict_size       = 1u;
+                assert(comp.compress(dp1, payload.data(), payload.size(), dd1.data(), dd1.size(), dsz1, &dst1) == BULATLZ_OK);
+                assert(dst1.matches == 0u && dst1.match_tokens == 0u);
+#ifdef BULATLZ_HAS_ZLIB
+                verify_inflate(dd1.data(), dsz1, payload);
+#endif
+            }
         }
     }
 }

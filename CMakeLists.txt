@@ -570,6 +570,23 @@ if(BULATLZ_BUILD_TESTS)
         set_tests_properties(test-opt-parser-deflate-asm PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
+    # 4b. AVX2 DEFLATE Optimal Parser s3 (inline 3..4B short-match) NASM kernel verification test (lib)
+    if(TARGET bulatlz_asm AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/test-opt-parser-deflate-s3-asm.cpp")
+        add_executable(test-opt-parser-deflate-s3-asm
+            tests/lib/test-opt-parser-deflate-s3-asm.cpp
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/deflate/deflate_pipeline.c"
+        )
+        target_include_directories(test-opt-parser-deflate-s3-asm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(test-opt-parser-deflate-s3-asm PRIVATE BULATLZ_HAS_ASM=1)
+        target_link_libraries(test-opt-parser-deflate-s3-asm PRIVATE bulatlz_warnings bulatlz_test_flags bulatlz_asm bulatlz_deflate)
+        if(ZLIB_FOUND)
+            target_link_libraries(test-opt-parser-deflate-s3-asm PRIVATE ZLIB::ZLIB)
+            target_compile_definitions(test-opt-parser-deflate-s3-asm PRIVATE BULATLZ_HAS_ZLIB=1)
+        endif()
+        add_test(NAME test-opt-parser-deflate-s3-asm COMMAND test-opt-parser-deflate-s3-asm --verify)
+        set_tests_properties(test-opt-parser-deflate-s3-asm PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     # Optional system libzstd for independent decompression verification in test-zstd-backend
     find_package(zstd CONFIG QUIET)
     set(BULATLZ_ZSTD_DECODER_TARGET "")

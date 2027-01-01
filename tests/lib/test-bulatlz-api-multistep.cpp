@@ -8,10 +8,10 @@
 //   - test_single_thread_streaming       : DEFLATE & Zstd sliding-buffer streaming across all valid (N, W) & ht3_bits {1,10,18},
 //                                          1-chunk & block-aligned 8B-ht3 (avail==3 shift) bit-exact parity, tiny/1-byte chunks
 //                                          (incl. ov==0 chain & parity), stdin 0-byte FINISH, empty stream, known vs UNKNOWN size, checksum, dict_size=1 & <M
-//   - test_forced_aging_and_prefix_shifts: mid-stream shrunk prefix (AVX2 aging W=8/16/32 & Zstd ht3_bits {1,14,18} incl. 3/4B-only
+//   - test_forced_aging_and_prefix_shifts: mid-stream shrunk prefix (AVX2 aging W=8/16/32 & DEFLATE/Zstd ht3_bits {1,13/14,18} incl. 3/4B-only
 //                                          data4 preservation), zero prefix, restored larger prefix, and post-aging match retention proof
 //   - test_oneshot_external_prefix       : begin(DEFAULT) + 1x chunk(prefix, src, FINISH) across all valid (N, W) & ht3_bits {1,18},
-//                                          overlong trimming, 8*ht3_entries warmup cap & short prefix warmup, boundary sizes (ZSTD_DCtx_refPrefix / inflateSetDictionary)
+//                                          overlong trimming, 8*ht3_entries warmup cap & short prefix warmup (Zstd & DEFLATE), boundary sizes (ZSTD_DCtx_refPrefix / inflateSetDictionary)
 //   - test_external_mt_assembly          : parallel std::thread workers assembling single Zstd frame
 //                                          (RAW_BLOCKS + zstd_write_frame_header + Xxh64, checksum 0/1,
 //                                          known/UNKNOWN size, ratio > independent frames, cross-codec
@@ -141,9 +141,6 @@ void test_single_thread_streaming() {
         const std::vector<uint8_t> payload = make_text_like(48u * 1024u, 0xA1B2C3D4ULL);
         for (size_t ci = 0u; ci < 2u; ++ci) {
             for (size_t ni = 0u; ni < 3u; ++ni) {
-                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
-                    continue;
-                }
                 for (size_t wi = 0u; wi < 3u; ++wi) {
                     bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                     p.min_match_len   = ns[ni];
@@ -182,26 +179,28 @@ void test_single_thread_streaming() {
                 }
             }
         }
-        // Explicit 1-chunk & sliding-buffer streaming parity across Zstd N=3 ht3_bits {1, 10, 18}
-        for (uint32_t hb3 : {1u, 10u, 18u}) {
-            bulatlz::Params p = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
-            p.dict_size       = 16384u;
-            p.block_size      = 8192u;
-            p.hash_bits       = 10u;
-            p.ht3_bits        = hb3;
-            const size_t ov   = bulatlz::recommended_input_overrun(p);
-            std::vector<uint8_t> padded = make_padded(payload, p);
-            std::vector<uint8_t> ref_dst(bulatlz::compress_bound(p, payload.size()));
-            std::vector<uint8_t> one_dst(ref_dst.size());
-            size_t               ref_sz = 0u, one_sz = 0u;
-            assert(comp.compress(p, padded.data(), payload.size(), ov, ref_dst.data(), ref_dst.size(), ref_sz) == BULATLZ_OK);
-            assert(comp.compress_begin(p, payload.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
-            assert(comp.compress_chunk(padded.data(), 0u, payload.size(), ov, one_dst.data(), one_dst.size(), one_sz,
-                                       BULATLZ_END_FINISH) == BULATLZ_OK);
-            assert(one_sz == ref_sz && std::memcmp(one_dst.data(), ref_dst.data(), ref_sz) == 0);
-            const std::vector<uint8_t> s = run_sliding_stream(
-                comp, p, payload, {1u, 7u, 65u, 8192u, 16384u, 24503u}, payload.size(), false, false);
-            verify_decoded_stream(BULATLZ_CODEC_ZSTD, s.data(), s.size(), nullptr, 0u, payload, true);
+        // Explicit 1-chunk & sliding-buffer streaming parity across Zstd & DEFLATE N=3 ht3_bits {1, 10, 18}
+        for (size_t ci = 0u; ci < 2u; ++ci) {
+            for (uint32_t hb3 : {1u, 10u, 18u}) {
+                bulatlz::Params p = bulatlz::default_params(codecs[ci]);
+                p.dict_size       = 16384u;
+                p.block_size      = 8192u;
+                p.hash_bits       = 10u;
+                p.ht3_bits        = hb3;
+                const size_t ov   = bulatlz::recommended_input_overrun(p);
+                std::vector<uint8_t> padded = make_padded(payload, p);
+                std::vector<uint8_t> ref_dst(bulatlz::compress_bound(p, payload.size()));
+                std::vector<uint8_t> one_dst(ref_dst.size());
+                size_t               ref_sz = 0u, one_sz = 0u;
+                assert(comp.compress(p, padded.data(), payload.size(), ov, ref_dst.data(), ref_dst.size(), ref_sz) == BULATLZ_OK);
+                assert(comp.compress_begin(p, payload.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+                assert(comp.compress_chunk(padded.data(), 0u, payload.size(), ov, one_dst.data(), one_dst.size(), one_sz,
+                                           BULATLZ_END_FINISH) == BULATLZ_OK);
+                assert(one_sz == ref_sz && std::memcmp(one_dst.data(), ref_dst.data(), ref_sz) == 0);
+                const std::vector<uint8_t> s = run_sliding_stream(
+                    comp, p, payload, {1u, 7u, 65u, 8192u, 16384u, 24503u}, payload.size(), false, false);
+                verify_decoded_stream(codecs[ci], s.data(), s.size(), nullptr, 0u, payload, true);
+            }
         }
     }
 
@@ -284,9 +283,6 @@ void test_single_thread_streaming() {
         };
         for (size_t ci = 0u; ci < 2u; ++ci) {
             for (size_t ni = 0u; ni < 3u; ++ni) {
-                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
-                    continue;
-                }
                 for (size_t wi = 0u; wi < 3u; ++wi) {
                     bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                     p.min_match_len   = ns[ni];
@@ -294,7 +290,7 @@ void test_single_thread_streaming() {
                     p.dict_size       = 4096u;
                     p.block_size      = 512u;
                     p.hash_bits       = 8u;
-                    if (codecs[ci] == BULATLZ_CODEC_ZSTD && ns[ni] == 3u) {
+                    if (ns[ni] == 3u) {
                         static const uint32_t kHt3Bits[3] = {1u, 10u, 18u};
                         p.ht3_bits                        = kHt3Bits[wi];
                     }
@@ -348,54 +344,56 @@ void test_single_thread_streaming() {
             std::memcpy(pay.data() + (bnd - 32u), s4, 3u); // 3-byte repeat matched at avail==3 inside chunk b
         }
 
-        for (uint32_t hb3 : {4u, 14u}) {
-            bulatlz::Params p = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
-            p.dict_size       = 4096u;
-            p.block_size      = static_cast<uint32_t>(kBlk);
-            p.hash_bits       = 8u;
-            p.ht3_bits        = hb3;
+        for (size_t ci = 0u; ci < 2u; ++ci) {
+            for (uint32_t hb3 : {4u, (codecs[ci] == BULATLZ_CODEC_ZSTD) ? 14u : 13u}) {
+                bulatlz::Params p = bulatlz::default_params(codecs[ci]);
+                p.dict_size       = 4096u;
+                p.block_size      = static_cast<uint32_t>(kBlk);
+                p.hash_bits       = 8u;
+                p.ht3_bits        = hb3;
 
-            std::vector<uint8_t> ref(bulatlz::compress_bound(p, pay.size()));
-            size_t               ref_sz = 0u;
-            assert(comp.compress(p, pay.data(), pay.size(), ref.data(), ref.size(), ref_sz) == BULATLZ_OK);
-            ref.resize(ref_sz);
+                std::vector<uint8_t> ref(bulatlz::compress_bound(p, pay.size()));
+                size_t               ref_sz = 0u;
+                assert(comp.compress(p, pay.data(), pay.size(), ref.data(), ref.size(), ref_sz) == BULATLZ_OK);
+                ref.resize(ref_sz);
 
-            // Block-aligned 4 x 512 B chunks (ov==128 and ov==0) must be 100% bit-exact with single-shot!
-            const std::vector<uint8_t> s_pad = run_sliding_stream(
-                comp, p, pay, {kBlk, kBlk, kBlk, kBlk}, pay.size(), false, false);
-            assert(s_pad == ref);
+                // Block-aligned 4 x 512 B chunks (ov==128 and ov==0) must be 100% bit-exact with single-shot!
+                const std::vector<uint8_t> s_pad = run_sliding_stream(
+                    comp, p, pay, {kBlk, kBlk, kBlk, kBlk}, pay.size(), false, false);
+                assert(s_pad == ref);
 
-            std::vector<uint8_t> out_buf(bulatlz::compress_bound(p, kBlk));
-            std::vector<uint8_t> s_ov0;
-            assert(comp.compress_begin(p, pay.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
-            for (size_t b = 0u; b < 4u; ++b) {
-                const size_t         pfx = b * kBlk;
-                std::vector<uint8_t> exact(pay.begin(), pay.begin() + static_cast<ptrdiff_t>(pfx + kBlk));
-                size_t               osz = 0u;
-                assert(comp.compress_chunk(exact.data(), pfx, kBlk, out_buf.data(), out_buf.size(), osz,
-                                           (b == 3u) ? BULATLZ_END_FINISH : BULATLZ_END_CONTINUE) == BULATLZ_OK);
-                s_ov0.insert(s_ov0.end(), out_buf.begin(), out_buf.begin() + static_cast<ptrdiff_t>(osz));
+                std::vector<uint8_t> out_buf(bulatlz::compress_bound(p, kBlk));
+                std::vector<uint8_t> s_ov0;
+                assert(comp.compress_begin(p, pay.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+                for (size_t b = 0u; b < 4u; ++b) {
+                    const size_t         pfx = b * kBlk;
+                    std::vector<uint8_t> exact(pay.begin(), pay.begin() + static_cast<ptrdiff_t>(pfx + kBlk));
+                    size_t               osz = 0u;
+                    assert(comp.compress_chunk(exact.data(), pfx, kBlk, out_buf.data(), out_buf.size(), osz,
+                                               (b == 3u) ? BULATLZ_END_FINISH : BULATLZ_END_CONTINUE) == BULATLZ_OK);
+                    s_ov0.insert(s_ov0.end(), out_buf.begin(), out_buf.begin() + static_cast<ptrdiff_t>(osz));
+                }
+                assert(s_ov0 == ref);
+                verify_decoded_stream(codecs[ci], s_ov0.data(), s_ov0.size(), nullptr, 0u, pay, true);
+
+                // 1-byte chunk chain crossing every avail==3 position (ov==0 == ov==128)
+                const std::vector<uint8_t> short_pay(pay.begin(), pay.begin() + 48);
+                const std::vector<size_t>  ones(short_pay.size(), 1u);
+                const std::vector<uint8_t> s1_pad = run_sliding_stream(
+                    comp, p, short_pay, ones, short_pay.size(), false, false);
+                std::vector<uint8_t> s1_ov0;
+                assert(comp.compress_begin(p, short_pay.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+                for (size_t i = 0u; i < short_pay.size(); ++i) {
+                    std::vector<uint8_t> exact(short_pay.begin(), short_pay.begin() + static_cast<ptrdiff_t>(i + 1u));
+                    size_t               osz = 0u;
+                    assert(comp.compress_chunk(exact.data(), i, 1u, out_buf.data(), out_buf.size(), osz,
+                                               (i + 1u == short_pay.size()) ? BULATLZ_END_FINISH : BULATLZ_END_CONTINUE)
+                           == BULATLZ_OK);
+                    s1_ov0.insert(s1_ov0.end(), out_buf.begin(), out_buf.begin() + static_cast<ptrdiff_t>(osz));
+                }
+                assert(s1_ov0 == s1_pad);
+                verify_decoded_stream(codecs[ci], s1_ov0.data(), s1_ov0.size(), nullptr, 0u, short_pay, true);
             }
-            assert(s_ov0 == ref);
-            verify_decoded_stream(BULATLZ_CODEC_ZSTD, s_ov0.data(), s_ov0.size(), nullptr, 0u, pay, true);
-
-            // 1-byte chunk chain crossing every avail==3 position (ov==0 == ov==128)
-            const std::vector<uint8_t> short_pay(pay.begin(), pay.begin() + 48);
-            const std::vector<size_t>  ones(short_pay.size(), 1u);
-            const std::vector<uint8_t> s1_pad = run_sliding_stream(
-                comp, p, short_pay, ones, short_pay.size(), false, false);
-            std::vector<uint8_t> s1_ov0;
-            assert(comp.compress_begin(p, short_pay.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
-            for (size_t i = 0u; i < short_pay.size(); ++i) {
-                std::vector<uint8_t> exact(short_pay.begin(), short_pay.begin() + static_cast<ptrdiff_t>(i + 1u));
-                size_t               osz = 0u;
-                assert(comp.compress_chunk(exact.data(), i, 1u, out_buf.data(), out_buf.size(), osz,
-                                           (i + 1u == short_pay.size()) ? BULATLZ_END_FINISH : BULATLZ_END_CONTINUE)
-                       == BULATLZ_OK);
-                s1_ov0.insert(s1_ov0.end(), out_buf.begin(), out_buf.begin() + static_cast<ptrdiff_t>(osz));
-            }
-            assert(s1_ov0 == s1_pad);
-            verify_decoded_stream(BULATLZ_CODEC_ZSTD, s1_ov0.data(), s1_ov0.size(), nullptr, 0u, short_pay, true);
         }
     }
 }
@@ -433,10 +431,13 @@ void test_forced_aging_and_prefix_shifts() {
             p.chain_len       = ws[wi];
             p.block_size      = 8192u;
             p.hash_bits       = 9u;
+            static const uint32_t kHt3BitsZstd[3]    = {1u, 14u, 18u};
+            static const uint32_t kHt3BitsDeflate[3] = {1u, 13u, 18u};
             if (codecs[ci] == BULATLZ_CODEC_ZSTD) {
-                static const uint32_t kHt3Bits[3] = {1u, 14u, 18u};
-                p.ht3_bits                        = kHt3Bits[wi];
-                p.content_checksum                = 1u;
+                p.ht3_bits         = kHt3BitsZstd[wi];
+                p.content_checksum = 1u;
+            } else {
+                p.ht3_bits         = kHt3BitsDeflate[wi];
             }
             const size_t ov = bulatlz::recommended_input_overrun(p);
 
@@ -489,31 +490,39 @@ void test_forced_aging_and_prefix_shifts() {
         }
     }
 
-    // Zstd N=3 8B ht3 aging: single 4-byte pattern "QWER" in chunk 1 (kept by shrunk prefix)
-    // matched once in chunk 2 (zero self-matches, zero >=5B repeats -> Pass 1 finds 0 matches),
+    // Zstd & DEFLATE N=3 8B ht3 aging: single 3-byte pattern "QWE" in chunk 1 (kept by shrunk prefix)
+    // matched once in chunk 2 (zero self-matches, zero >=4B repeats -> Pass 1 finds 0 matches on both codecs),
     // proving BULATLZ_TABLE_AGE ages pos_p1 while preserving data4 intact!
-    {
+    for (size_t ci = 0u; ci < 2u; ++ci) {
         std::vector<uint8_t> p3(1536u, static_cast<uint8_t>(0x80u));
-        // Place "QWER" near the end of chunk 1 (inside trailing 512 B kept by shrunk prefix)
-        p3[1524u] = 'Q'; p3[1525u] = 'W'; p3[1526u] = 'E'; p3[1527u] = 'R';
-        // Chunk 2 (16 B): single "QWER" surrounded by unique non-0x80 bytes (zero >=5B repeats, zero self-repeats)
+        // Train chunk 1 (1024..1520) with frequent short 3B matches ("xyz" + varying high byte) so adaptive
+        // Huffman/FSE prices value 3-byte short matches over rare literals in chunk 2.
+        for (size_t i = 1024u; i + 4u <= 1520u; i += 4u) {
+            p3[i + 0u] = 'x';
+            p3[i + 1u] = 'y';
+            p3[i + 2u] = 'z';
+            p3[i + 3u] = static_cast<uint8_t>(0x80u + ((i - 1024u) / 4u));
+        }
+        // Place "QWE" near the end of chunk 1 (inside trailing 512 B kept by shrunk prefix)
+        p3[1528u] = 'Q'; p3[1529u] = 'W'; p3[1530u] = 'E'; p3[1531u] = 'R';
+        // Chunk 2 (16 B): single "QWE" (differs at byte 3 so zero >=4B repeats & zero self-repeats)
         const uint8_t c2_bytes[16] = {
-            0x01u, 0x02u, 0x03u, 0x04u, 'Q', 'W', 'E', 'R',
+            0x01u, 0x02u, 0x03u, 0x04u, 'Q', 'W', 'E', 'Z',
             0x05u, 0x06u, 0x07u, 0x08u, 0x09u, 0x0Au, 0x0Bu, 0x0Cu
         };
         p3.insert(p3.end(), c2_bytes, c2_bytes + sizeof(c2_bytes));
 
-        bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
-        zp.dict_size       = 2048u;
-        zp.block_size      = 512u;
-        zp.hash_bits       = 8u;
-        zp.ht3_bits        = 12u;
-        std::vector<uint8_t> dst(bulatlz::compress_bound(zp, 1024u));
+        bulatlz::Params hp = bulatlz::default_params(codecs[ci]);
+        hp.dict_size       = 2048u;
+        hp.block_size      = 512u;
+        hp.hash_bits       = 8u;
+        hp.ht3_bits        = 12u;
+        std::vector<uint8_t> dst(bulatlz::compress_bound(hp, 1024u));
         std::vector<uint8_t> stream;
         size_t               osz = 0u;
         bulatlz::Stats       st2{};
 
-        assert(comp.compress_begin(zp, p3.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+        assert(comp.compress_begin(hp, p3.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
         assert(comp.compress_chunk(p3.data(), 0u, 1024u, dst.data(), dst.size(), osz, BULATLZ_END_CONTINUE) == BULATLZ_OK);
         stream.insert(stream.end(), dst.begin(), dst.begin() + static_cast<ptrdiff_t>(osz));
         assert(comp.compress_chunk(p3.data(), 1024u, 512u, dst.data(), dst.size(), osz, BULATLZ_END_CONTINUE) == BULATLZ_OK);
@@ -523,7 +532,7 @@ void test_forced_aging_and_prefix_shifts() {
                                    BULATLZ_END_FINISH, &st2) == BULATLZ_OK);
         stream.insert(stream.end(), dst.begin(), dst.begin() + static_cast<ptrdiff_t>(osz));
         assert(st2.matches == 0u && st2.match_tokens == 1u);
-        verify_decoded_stream(BULATLZ_CODEC_ZSTD, stream.data(), stream.size(), nullptr, 0u, p3, true);
+        verify_decoded_stream(codecs[ci], stream.data(), stream.size(), nullptr, 0u, p3, true);
     }
 }
 
@@ -546,16 +555,13 @@ void test_oneshot_external_prefix() {
 
         for (size_t ci = 0u; ci < 2u; ++ci) {
             for (size_t ni = 0u; ni < 3u; ++ni) {
-                if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
-                    continue;
-                }
                 for (size_t wi = 0u; wi < 3u; ++wi) {
                     bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                     p.min_match_len   = ns[ni];
                     p.chain_len       = ws[wi];
                     p.dict_size       = 32768u;
                     p.block_size      = 8192u;
-                    if (codecs[ci] == BULATLZ_CODEC_ZSTD && ns[ni] == 3u) {
+                    if (ns[ni] == 3u) {
                         static const uint32_t kHt3Bits[3] = {1u, 14u, 18u};
                         p.ht3_bits                        = kHt3Bits[wi];
                     }
@@ -597,8 +603,8 @@ void test_oneshot_external_prefix() {
             p.dict_size       = dict_sz;
             p.hash_bits       = 10u;
             p.block_size      = 4096u;
+            p.ht3_bits        = 18u;
             if (codecs[ci] == BULATLZ_CODEC_ZSTD) {
-                p.ht3_bits         = 18u;
                 p.content_checksum = 1u;
             }
             const size_t ov = bulatlz::recommended_input_overrun(p);
@@ -639,32 +645,32 @@ void test_oneshot_external_prefix() {
         }
     }
 
-    // 3. Zstd N=3 BULATLZ_TABLE_RESET warmup cap (8 * ht3_entries) and short prefix warmup
-    {
-        // Single 4-byte pattern "ABCD" in prefix, surrounded by 0x80 (absent from src -> zero accidental matches
-        // and zero Pass 1 N=5 matches). With ht3_bits = 5 (32 entries), warmup cap = 8 * 32 = 256 trailing positions.
-        bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
-        zp.dict_size       = 4096u;
-        zp.block_size      = 4096u;
-        zp.hash_bits       = 8u;
-        zp.ht3_bits        = 5u;
+    // 3. Zstd & DEFLATE N=3 BULATLZ_TABLE_RESET warmup cap (8 * ht3_entries) and short prefix warmup
+    for (size_t ci = 0u; ci < 2u; ++ci) {
+        // Single 3-byte pattern "QWE" in prefix (buf[place_off + 3] = 0x80 != 'Z' -> zero >=4B Pass 1 matches
+        // on both codecs, and zero 5-bit ht3 collisions in the surrounding positions).
+        // With ht3_bits = 5 (32 entries), warmup cap = 8 * 32 = 256 trailing positions.
+        bulatlz::Params hp = bulatlz::default_params(codecs[ci]);
+        hp.dict_size       = 4096u;
+        hp.block_size      = 4096u;
+        hp.hash_bits       = 8u;
+        hp.ht3_bits        = 5u;
 
         auto run_cap_probe = [&](size_t pref_sz, size_t place_off, bool expect_hit) {
             std::vector<uint8_t> buf(pref_sz + 16u, static_cast<uint8_t>(0x80u));
-            buf[place_off + 0u] = 'A'; buf[place_off + 1u] = 'B';
-            buf[place_off + 2u] = 'C'; buf[place_off + 3u] = 'D';
-            // Source: 16 bytes with single "ABCD" and unique non-0x80 surrounding bytes (zero self-matches)
+            buf[place_off + 0u] = 'Q'; buf[place_off + 1u] = 'W'; buf[place_off + 2u] = 'E';
+            // Source: 16 bytes with single "QWE" followed by 'Z' (distinct from prefix's 0x80)
             const uint8_t src_bytes[16] = {
-                0x01u, 0x02u, 0x03u, 0x04u, 'A', 'B', 'C', 'D',
+                0x01u, 0x02u, 0x03u, 0x04u, 'Q', 'W', 'E', 'Z',
                 0x05u, 0x06u, 0x07u, 0x08u, 0x09u, 0x0Au, 0x0Bu, 0x0Cu
             };
             std::memcpy(buf.data() + pref_sz, src_bytes, sizeof(src_bytes));
             const std::vector<uint8_t> exp(src_bytes, src_bytes + sizeof(src_bytes));
 
-            std::vector<uint8_t> dst(bulatlz::compress_bound(zp, sizeof(src_bytes)));
+            std::vector<uint8_t> dst(bulatlz::compress_bound(hp, sizeof(src_bytes)));
             size_t               osz = 0u;
             bulatlz::Stats       st{};
-            assert(comp.compress_begin(zp, sizeof(src_bytes), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+            assert(comp.compress_begin(hp, sizeof(src_bytes), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
             assert(comp.compress_chunk(buf.data(), pref_sz, sizeof(src_bytes), dst.data(), dst.size(), osz,
                                        BULATLZ_END_FINISH, &st) == BULATLZ_OK);
             assert(st.matches == 0u);
@@ -673,7 +679,7 @@ void test_oneshot_external_prefix() {
             } else {
                 assert(st.match_tokens == 0u);
             }
-            verify_decoded_stream(BULATLZ_CODEC_ZSTD, dst.data(), osz, buf.data(), pref_sz, exp, true);
+            verify_decoded_stream(codecs[ci], dst.data(), osz, buf.data(), pref_sz, exp, true);
         };
 
         // Early prefix offset 8 (outside trailing 8 * 32 = 256 warmup cap) -> skipped on RESET

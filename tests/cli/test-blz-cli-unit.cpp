@@ -109,13 +109,14 @@ void test_level_presets() {
         assert(p.chain_len == e.chain);
         assert(p.hash_bits == e.hash_bits);
         assert(blz::cli::hash_table_bytes(p.hash_bits, p.chain_len) == e.table_bytes);
-        assert(p.min_match_len == 4u);
+        assert(p.min_match_len == 3u);
         assert(p.max_match_len == 258u);
         assert(p.block_size == 131072u);
         assert(p.fast_match_len == 32u);
         assert(p.parser_k == 3u);
         assert(p.content_checksum == 0u);
-        assert(p.ht3_bits == 0u);
+        assert(p.ht3_bits == 13u);
+        assert(blz::cli::ht3_table_bytes(p.ht3_bits) == (64ULL << 10));
     }
 }
 
@@ -146,22 +147,24 @@ void test_small_file_downsizing() {
     assert(p.hash_bits == 18u);
     assert(p.ht3_bits == 14u);
 
-    // Zstd small-file ht3_bits downsizing thresholds (DEFLATE stays 0)
+    // Zstd & DEFLATE small-file ht3_bits downsizing thresholds (14 cap Zstd, 13 cap DEFLATE)
     {
-        struct Ht3Case { uint64_t sz; uint32_t exp; };
+        struct Ht3Case { uint64_t sz; uint32_t exp_zstd; uint32_t exp_def; };
         const Ht3Case cases[] = {
-            {0u, 1u}, {1u, 10u}, {1024u, 10u}, {1025u, 11u}, {2048u, 11u},
-            {2049u, 12u}, {4096u, 12u}, {4097u, 13u}, {8192u, 13u},
-            {8193u, 14u}, {16383u, 14u}, {16384u, 14u},
+            {0u, 1u, 1u}, {1u, 10u, 10u}, {1024u, 10u, 10u}, {1025u, 11u, 11u}, {2048u, 11u, 11u},
+            {2049u, 12u, 12u}, {4096u, 12u, 12u}, {4097u, 13u, 13u}, {8192u, 13u, 13u},
+            {8193u, 14u, 13u}, {16383u, 14u, 13u}, {16384u, 14u, 13u},
         };
         for (const Ht3Case& c : cases) {
             assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 8, empty_ov, c.sz, true, p, err));
-            assert(p.ht3_bits == c.exp);
+            assert(p.ht3_bits == c.exp_zstd);
             assert(blz::cli::resolve_params(BULATLZ_CODEC_DEFLATE, 8, empty_ov, c.sz, true, p, err));
-            assert(p.ht3_bits == 0u);
+            assert(p.ht3_bits == c.exp_def);
         }
         assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 8, empty_ov, 0u, false, p, err));
         assert(p.ht3_bits == 14u);
+        assert(blz::cli::resolve_params(BULATLZ_CODEC_DEFLATE, 8, empty_ov, 0u, false, p, err));
+        assert(p.ht3_bits == 13u);
     }
 
     // Explicit overrides must NOT be downsized for small files
@@ -288,8 +291,11 @@ void test_small_file_downsizing() {
         bulatlz::Params pd{};
         assert(blz::cli::resolve_params(BULATLZ_CODEC_DEFLATE, 15, empty_ov, 0u, false, pd, err));
         assert(bulatlz::recommended_input_overrun(pd) == 128u);
+        assert(pd.min_match_len == 3u);
+        assert(blz::cli::uses_pass1_n4(pd));
         assert(blz::cli::max_input_size_for_params(pd) == (uint64_t{1} << 31));
         assert(std::string(blz::cli::input_size_limit_description(pd)).find("2 GiB") != std::string::npos);
+        assert(std::string(blz::cli::input_size_limit_description(pd)).find("DEFLATE minMatch=3") != std::string::npos);
 
         blz::cli::ParamOverrides n4m64{};
         n4m64.has_min_match  = true;
@@ -298,7 +304,24 @@ void test_small_file_downsizing() {
         n4m64.fast_match_len = 64u;
         bulatlz::Params pn4{};
         assert(blz::cli::resolve_params(BULATLZ_CODEC_ZSTD, 15, n4m64, 0u, false, pn4, err));
+        assert(blz::cli::uses_pass1_n4(pn4));
         assert(blz::cli::max_input_size_for_params(pn4) == (uint64_t{1} << 31));
+        assert(std::string(blz::cli::input_size_limit_description(pn4)).find("minMatch=4") != std::string::npos);
+
+        bulatlz::Params pdn4{};
+        assert(blz::cli::resolve_params(BULATLZ_CODEC_DEFLATE, 15, n4m64, 0u, false, pdn4, err));
+        assert(blz::cli::uses_pass1_n4(pdn4));
+        assert(blz::cli::max_input_size_for_params(pdn4) == (uint64_t{1} << 31));
+
+        blz::cli::ParamOverrides n5_ov{};
+        n5_ov.has_min_match = true;
+        n5_ov.min_match_len = 5u;
+        bulatlz::Params pdn5{};
+        assert(blz::cli::resolve_params(BULATLZ_CODEC_DEFLATE, 15, n5_ov, 0u, false, pdn5, err));
+        assert(!blz::cli::uses_pass1_n4(pdn5));
+        assert(blz::cli::max_input_size_for_params(pdn5)
+               == static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - 1u);
+        assert(std::string(blz::cli::input_size_limit_description(pdn5)).find("4 GiB") != std::string::npos);
     }
 }
 
@@ -458,6 +481,14 @@ void test_option_parsing() {
             {{"--zstd=ht3Log=18,ht3=32k"}, 12u, 3u},
             {{"--zstd=ht3=256k", "--blz=ht3Bits=12"}, 12u, 3u},
             {{"--zstd=mml=5,ht3=256k"}, 15u, 5u},
+            {{"--deflate", "--blz=mml=3"}, 10u, 3u},
+            {{"--deflate", "--blz=ht3=64k"}, 13u, 3u},
+            {{"--zstd=ht3=64k", "--deflate"}, 13u, 3u},
+            {{"--deflate", "--zstd=ht3Log=14"}, 14u, 3u},
+            {{"--zstd=ht3Bits=14", "--format=deflate"}, 14u, 3u},
+            {{"--deflate", "-b8", "--blz=ht3=256k"}, 15u, 3u},
+            {{"--deflate", "--blz=mml=4"}, 10u, 4u},
+            {{"--deflate", "--blz=mml=5,ht3=256k"}, 15u, 5u},
         };
         for (const Ht3OptCase& c : cases) {
             assert(parse_vec(c.args, opts, err));
@@ -592,14 +623,12 @@ void test_option_parsing() {
 
     // Error cases in resolve_params
     const std::vector<std::vector<std::string>> bad_resolve_cases = {
-        {"--deflate", "--zstd=d=64k"}, {"--deflate", "--blz=mml=3"},
-        {"--zstd=mml=3", "--deflate"}, {"--zstd=b=256k"},
+        {"--deflate", "--zstd=d=64k"},
+        {"--zstd=b=256k"},
         {"--zstd=w=32,hlog=5"}, {"--zstd=w=32,hb=28"},
         {"--zstd=m=48,M=64"}, {"--zstd=h=64g"},
         {"--zstd=ht3=129m"}, {"--zstd=ht3=134217729"}, {"--zstd=ht3=1g"}, {"--zstd=ht3=28^"},
-        {"--deflate", "--blz=ht3=64k"}, {"--zstd=ht3=64k", "--deflate"},
-        {"--deflate", "--zstd=ht3Log=14"}, {"--zstd=ht3Bits=14", "--format=deflate"},
-        {"--deflate", "-b8", "--blz=ht3=64k"},
+        {"--deflate", "--blz=ht3=129m"}, {"--deflate", "--blz=ht3=28^"},
     };
     for (const auto& args : bad_resolve_cases) {
         assert(parse_vec(args, opts, err));

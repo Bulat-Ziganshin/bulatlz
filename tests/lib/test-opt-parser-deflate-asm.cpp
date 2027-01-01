@@ -492,7 +492,7 @@ static void check_case(const char* label,
     bulatlz_opt_parser_ctx ref_ctx{};
     ref_ctx.src    = src;
     ref_ctx.prices = &prices;
-    bulatlz_reset_opt_parser_block(&ref_ctx);
+    bulatlz_reset_opt_parser_deflate_block(&ref_ctx);
 
     uint64_t ref_cost = 0u;
     for (const StridedBatch& b : batches) {
@@ -525,7 +525,7 @@ static void check_case(const char* label,
         bulatlz_opt_parser_ctx asm_ctx{};
         asm_ctx.src    = src;
         asm_ctx.prices = &prices;
-        bulatlz_reset_opt_parser_block(&asm_ctx);
+        bulatlz_reset_opt_parser_deflate_block(&asm_ctx);
 
         uint64_t asm_cost = 0u;
         for (const StridedBatch& b : batches) {
@@ -882,7 +882,7 @@ static void test_renormalization_and_streaming() {
             bulatlz_opt_parser_ctx rctx{}, actx{};
             rctx.src = src.data(); rctx.matches = smb.ptr(); rctx.prices = &prices;
             rctx.pos_start = 0u; rctx.pos_end = kCapN; rctx.best_len = ref_bl.data();
-            bulatlz_reset_opt_parser_block(&rctx);
+            bulatlz_reset_opt_parser_deflate_block(&rctx);
             actx = rctx; actx.best_len = asm_bl.data();
             const uint64_t rcost = opt_parser_deflate_ref_exact(&rctx);
             const uint64_t acost = call_kernel_checked(ke.fn, &actx);
@@ -933,7 +933,7 @@ static void test_renormalization_and_streaming() {
         single.pos_end   = N;
         single.match_idx = 0u;
         single.best_len  = single_bl.data();
-        bulatlz_reset_opt_parser_block(&single);
+        bulatlz_reset_opt_parser_deflate_block(&single);
         const uint64_t single_cost = call_kernel_checked(ke.fn, &single);
 
         // Chunked streaming call with odd/even/tiny/large chunks
@@ -942,7 +942,7 @@ static void test_renormalization_and_streaming() {
         stream.matches   = smb.ptr();
         stream.prices    = &prices;
         stream.match_idx = 0u;
-        bulatlz_reset_opt_parser_block(&stream);
+        bulatlz_reset_opt_parser_deflate_block(&stream);
 
         const uint32_t steps[] = {1u, 2u, 3u, 7u, 17u, 31u, 32u, 33u, 100u, 4095u, 4096u, 4097u, 5133u};
         uint32_t pos           = 0u;
@@ -1140,7 +1140,7 @@ static void test_end_to_end_with_pass1_pass2() {
             c3.src     = buf.data();
             c3.matches = matches.u32();
             c3.prices  = &prices;
-            bulatlz_reset_opt_parser_block(&c3);
+            bulatlz_reset_opt_parser_deflate_block(&c3);
 
             uint64_t asm_total_cost = 0u;
             uint32_t block_start    = 0u;
@@ -1156,7 +1156,7 @@ static void test_end_to_end_with_pass1_pass2() {
                 asm_total_cost += ke.fn(&c3);
                 parsed_pos = next_block_end;
                 if (parsed_pos < test_size) {
-                    bulatlz_reset_opt_parser_block(&c3);
+                    bulatlz_reset_opt_parser_deflate_block(&c3);
                     block_start    = parsed_pos;
                     next_block_end = std::min<uint32_t>(parsed_pos + c.block_size, test_size);
                 }
@@ -1213,7 +1213,7 @@ static void test_end_to_end_with_pass1_pass2() {
                 if (parsed_pos == next_block_end) {
                     asm_total_cost += blk_cost;
                     if (parsed_pos < test_size) {
-                        bulatlz_reset_opt_parser_block(&c3);
+                        bulatlz_reset_opt_parser_deflate_block(&c3);
                         block_start    = parsed_pos;
                         next_block_end = std::min<uint32_t>(parsed_pos + c.block_size, test_size);
                     }
@@ -1231,7 +1231,7 @@ static void test_end_to_end_with_pass1_pass2() {
                     parsed_pos              = next_block_end;
                     asm_total_cost         += blk_cost;
                     if (parsed_pos < test_size) {
-                        bulatlz_reset_opt_parser_block(&c3);
+                        bulatlz_reset_opt_parser_deflate_block(&c3);
                         block_start    = parsed_pos;
                         next_block_end = std::min<uint32_t>(parsed_pos + c.block_size, test_size);
                     }
@@ -1343,7 +1343,7 @@ static void test_huffman_price_updates() {
     for (uint32_t min_l : {3u, 4u, 5u}) {
         bulatlz_opt_parser_prices prices{};
         std::memset(&prices, 0xAA, sizeof(prices));
-        bulatlz_update_opt_parser_prices_from_huffman(&prices, &lens, min_l);
+        bulatlz_update_deflate_opt_parser_prices_from_huffman(&prices, &lens, min_l);
         verify_deflate_inv_m(prices);
 
         for (uint32_t b = 0; b < 256u; ++b) {
@@ -1487,7 +1487,7 @@ static Pass4RunResult run_pass4_in_memory(const uint8_t* buf,
     c3.src     = buf;
     c3.matches = matches.u32();
     c3.prices  = &prices;
-    bulatlz_reset_opt_parser_block(&c3);
+    bulatlz_reset_opt_parser_deflate_block(&c3);
 
     uint32_t block_start    = 0u;
     uint32_t parsed_pos     = 0u;
@@ -1498,10 +1498,11 @@ static Pass4RunResult run_pass4_in_memory(const uint8_t* buf,
         const bool     is_final  = (next_block_end == size);
         best_len_raw[block_len]  = static_cast<uint8_t>(c3.dp[0]);
 
-        const bool tb_ok = bulatlz_traceback_opt_parser_block(
+        const bool tb_ok = bulatlz_traceback_opt_parser_deflate_block(
             best_len_raw.data(), block_start, block_len,
             blk_matches.cur_data(), blk_matches.pos_data(),
             blk_matches.len_data(), blk_matches.size(),
+            nullptr,
             &prices, &block_seqs.buf,
             &res.total_literals, &res.total_matches);
         assert(tb_ok);
@@ -1518,14 +1519,14 @@ static Pass4RunResult run_pass4_in_memory(const uint8_t* buf,
             block_seqs.buf.data, block_seqs.buf.size,
             is_final);
         if (update_prices && !is_final) {
-            bulatlz_update_opt_parser_prices_from_huffman(&prices, lens, N);
+            bulatlz_update_deflate_opt_parser_prices_from_huffman(&prices, lens, N);
         }
         blk_matches.clear();
         res.total_cost += block_cost;
         ++res.total_blocks;
 
         if (parsed_pos < size) {
-            bulatlz_reset_opt_parser_block(&c3);
+            bulatlz_reset_opt_parser_deflate_block(&c3);
             block_start    = parsed_pos;
             next_block_end = static_cast<uint32_t>(
                 std::min<uint64_t>(uint64_t(parsed_pos) + block_size, size));
@@ -1878,7 +1879,7 @@ static void run_bench() {
             bulatlz_opt_parser_ctx ctx{};
             ctx.src    = src.data();
             ctx.prices = &prices;
-            bulatlz_reset_opt_parser_block(&ctx);
+            bulatlz_reset_opt_parser_deflate_block(&ctx);
             uint64_t last = 0u;
             for (const StridedBatch& b : batches) {
                 ctx.matches   = b.buf.ptr();

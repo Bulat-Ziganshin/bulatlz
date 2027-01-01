@@ -194,11 +194,58 @@ size_t bulatlz_asm_opt_mf_pass2_m32_avx2(bulatlz_pass2_ctx* ctx);
 size_t bulatlz_asm_opt_mf_pass2_m64_avx2(bulatlz_pass2_ctx* ctx);
 
 /* =============================================================================
+ * Shared Pass 3 inline 3..4-byte short-match hash table (`ht3`)
+ *   Used by both `opt-parser-deflate.asm` (`s3_k2..k5`) and
+ *   `opt-parser-zstd.asm` (`s3_k2..k5`).
+ * ============================================================================= */
+
+#define BULATLZ_HASH3_K32               0x35A7BD00u /* (506832829u << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32) */
+#define BULATLZ_HT3_MIN_BITS            1u          /* 2 slots (16 B) */
+#define BULATLZ_HT3_MAX_BITS            24u         /* 16,777,216 slots (128 MiB; exact 3-byte bijection) */
+#define BULATLZ_ZSTD_HT3_DEFAULT_BITS   14u         /* 16,384 slots (128 KiB) */
+#define BULATLZ_DEFLATE_HT3_DEFAULT_BITS 13u        /* 8,192 slots (64 KiB) */
+#define BULATLZ_HT3_SHORT_MAX_LEN       4u
+#define BULATLZ_HT3_SHORT_LEN_SHIFT     29u         /* bits 29..31 of short_dist[] hold short_len in [0..4] */
+#define BULATLZ_HT3_SHORT_DIST_MASK     0x1FFFFFFFu /* bits 0..28 of short_dist[] hold dist in [1..512 MiB - 1] */
+#define BULATLZ_HT3_SHORT_MAX_DIST      0x1FFFFFFFu /* inclusive cap for short-match distance (512 MiB - 1) */
+#define BULATLZ_HT3_S3_PREFETCH_DIST    2u          /* +2 lookahead prefetch in 2x-unrolled s3 ASM loop */
+#define BULATLZ_HT3_S3_ASM_MARGIN       5u          /* dword [src + pos + 2] reads up to pos + 5 (< pos_end + 5) */
+#define BULATLZ_HT3_WARMUP_MULT         8u          /* prefix warmup depth cap on reset: 8 * (1 << ht3_bits) */
+
+/* 8-byte Pass 3 3-byte short-match hash table slot. */
+typedef struct bulatlz_ht3_entry {
+    uint32_t pos_p1; /* +0: match_pos + 1 (0 = empty) */
+    uint32_t data4;  /* +4: raw little-endian 4 bytes at src[match_pos .. match_pos + 3] */
+} bulatlz_ht3_entry;
+
+BULATLZ_STATIC_ASSERT(sizeof(bulatlz_ht3_entry) == 8u, "bulatlz_ht3_entry size mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_ht3_entry, pos_p1) == 0u, "bulatlz_ht3_entry.pos_p1 offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_ht3_entry, data4)  == 4u, "bulatlz_ht3_entry.data4 offset mismatch");
+
+static inline uint32_t bulatlz_ht3_entries(uint32_t ht3_bits) {
+    return 1u << ht3_bits;
+}
+
+static inline uint64_t bulatlz_ht3_bytes(uint32_t ht3_bits) {
+    return (uint64_t)sizeof(bulatlz_ht3_entry) << ht3_bits;
+}
+
+static inline uint32_t bulatlz_ht3_shift(uint32_t ht3_bits) {
+    return 32u - ht3_bits;
+}
+
+/* =============================================================================
  * lib/asm/avx2/opt-parser-deflate.asm
- *   bulatlz_asm_opt_parser_deflate_k2_avx2
- *   bulatlz_asm_opt_parser_deflate_k3_avx2
- *   bulatlz_asm_opt_parser_deflate_k4_avx2
- *   bulatlz_asm_opt_parser_deflate_k5_avx2
+ *   Pure Pass 2 consumer kernels:
+ *     bulatlz_asm_opt_parser_deflate_k2_avx2
+ *     bulatlz_asm_opt_parser_deflate_k3_avx2
+ *     bulatlz_asm_opt_parser_deflate_k4_avx2
+ *     bulatlz_asm_opt_parser_deflate_k5_avx2
+ *   Inline 3..4-byte short-match + Pass 2 consumer kernels:
+ *     bulatlz_asm_opt_parser_deflate_s3_k2_avx2
+ *     bulatlz_asm_opt_parser_deflate_s3_k3_avx2
+ *     bulatlz_asm_opt_parser_deflate_s3_k4_avx2
+ *     bulatlz_asm_opt_parser_deflate_s3_k5_avx2
  * ============================================================================= */
 
 #define BULATLZ_OPT_PARSER_MAX_LEN            32u
@@ -254,7 +301,7 @@ static inline void bulatlz_fill_opt_parser_inv_m(uint16_t* inv_m, uint32_t max_l
 }
 
 /*
- * Precomputed fixed price tables for `bulatlz_asm_opt_parser_deflate_k{2,3,4,5}_avx2`.
+ * Precomputed fixed price tables for `bulatlz_asm_opt_parser_deflate_{,s3_}k{2,3,4,5}_avx2`.
  *
  * Invariants:
  *   - `dist_prices[0..63]` holds 16-bit unsigned distance slot prices in [0..32767]
@@ -286,7 +333,7 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_prices, inv_m)       == 1280u,
 
 /*
  * Streaming context struct shared between C and NASM (`lib/asm/x64_abi.inc`) for
- * forward-only AVX2 DEFLATE optimal parser kernels (`bulatlz_asm_opt_parser_deflate_k{2,3,4,5}_avx2`).
+ * forward-only AVX2 DEFLATE optimal parser kernels (`bulatlz_asm_opt_parser_deflate_{,s3_}k{2,3,4,5}_avx2`).
  *
  * Buffer safety & invariant preconditions:
  *   1. `src` may be a real or virtual base pointer (arbitrary `uintptr_t`, including 0 or
@@ -303,7 +350,8 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_prices, inv_m)       == 1280u,
  *   4. Sentinel padding: past the last valid match in the batch, callers MUST append at least
  *      `K + 1` sentinel entries (recommended `BULATLZ_OPT_PARSER_SENTINEL_PAD = 8`) with:
  *        `cur = UINT32_MAX`, `pos = UINT32_MAX - 1`, `len = 0`.
- *   5. `pos_end <= UINT32_MAX - 1` so `pos + 1 < UINT32_MAX` never collides with sentinels.
+ *   5. `pos_end <= UINT32_MAX - 1` so `pos + 1 < UINT32_MAX` never collides with sentinels and
+ *      `ht3` entries `pos + 1` never overflow to 0.
  *   6. `dp[32]` holds the 32-position sliding DP window in Modulo-2 interleaved layout,
  *      where each element stores `(rel_cost << 5) | (best_len - 1)`.
  *      Initialize a fresh block/stream with `dp[0] = 0`, `dp[1..31] = BULATLZ_OPT_PARSER_INF32`,
@@ -315,31 +363,57 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_prices, inv_m)       == 1280u,
  *      `pos_end - pos_start` bytes; each `best_len[pos - pos_start]` receives the low byte of
  *      `dp[pos]` whose low 5 bits (`val & 31`) hold `best_len_into[pos] - 1`. Empty calls
  *      (`pos_start >= pos_end`) do not dereference `best_len`.
+ *   9. Additional preconditions for `s3` kernels (`bulatlz_asm_opt_parser_deflate_s3_k{2,3,4,5}_avx2`;
+ *      ignored by pure `k{2,3,4,5}` kernels) when `pos_start < pos_end`:
+ *        - `[src + pos_start .. src + pos_end + BULATLZ_HT3_S3_ASM_MARGIN)` (`pos_end + 5`)
+ *          MUST resolve to readable memory (dword loads at `src + pos` and prefetch lookahead
+ *          `src + pos + 2`; zero overrun past `logical_end` when `pos_end <= logical_end - 5`).
+ *        - `ht3_shift` MUST equal `32 - ht3_bits` in `[8 .. 31]` (`ht3_bits` in `[1 .. 24]`).
+ *        - `ht3` must point to a writable array of `1u << (32 - ht3_shift)` `bulatlz_ht3_entry`
+ *          slots storing `{pos_p1, data4}` (`pos_p1 == 0` = empty); every non-zero entry with
+ *          `1 <= cur_pos - match_pos <= short_max_dist` MUST satisfy `match_pos < cur_pos` and
+ *          store the genuine 4-byte sequence `src[match_pos .. match_pos + 3]` in `data4`
+ *          (the ASM kernel never reads `src[match_pos]`).
+ *        - `short_max_dist` specifies the inclusive maximum short-match distance
+ *          (`0 .. BULATLZ_HT3_SHORT_MAX_DIST`, i.e., `<= 0x1FFFFFFF` = 512 MiB - 1).
+ *        - `short_dist` must point to a writable buffer of at least `pos_end - pos_start` `uint32_t`
+ *          entries; each `short_dist[pos - pos_start]` receives `0` on miss/out-of-dict or
+ *          `((short_len << BULATLZ_HT3_SHORT_LEN_SHIFT) | dist)` with `short_len` in `[0 .. 4]`
+ *          and `dist` in `[1 .. short_max_dist]`. Empty calls (`pos_start >= pos_end`) do not
+ *          dereference `ht3` or `short_dist`.
  */
 typedef struct bulatlz_opt_parser_ctx {
-    const uint8_t*                   src;        /* +0:   input byte buffer */
-    const uint32_t*                  matches;    /* +8:   SoA matches (cur +0, pos +16384 B, len +32768 B) */
-    const bulatlz_opt_parser_prices* prices;     /* +16:  fixed price tables + inv_m (32-byte aligned) */
-    uint64_t                         cost_base;  /* +24:  in/out accumulated renormalized base cost */
-    uint32_t                         pos_start;  /* +32:  inclusive start position */
-    uint32_t                         pos_end;    /* +36:  exclusive end position */
-    uint32_t                         match_idx;  /* +40:  in/out index into SoA matches planes */
-    uint32_t                         _pad;       /* +44:  explicit alignment padding */
-    uint32_t                         dp[32];     /* +48:  in/out Modulo-2 interleaved DP window (128 B) */
-    uint8_t*                         best_len;   /* +176: out: best_len_raw[pos_end - pos_start] */
+    const uint8_t*                   src;            /* +0:   input byte buffer */
+    const uint32_t*                  matches;        /* +8:   SoA matches (cur +0, pos +16384 B, len +32768 B) */
+    const bulatlz_opt_parser_prices* prices;         /* +16:  fixed price tables + inv_m (32-byte aligned) */
+    uint64_t                         cost_base;      /* +24:  in/out accumulated renormalized base cost */
+    uint32_t                         pos_start;      /* +32:  inclusive start position */
+    uint32_t                         pos_end;        /* +36:  exclusive end position */
+    uint32_t                         match_idx;      /* +40:  in/out index into SoA matches planes */
+    uint32_t                         short_max_dist; /* +44:  s3 only: max allowed short-match distance (0 .. 0x1FFFFFFF) */
+    uint32_t                         dp[32];         /* +48:  in/out Modulo-2 interleaved DP window (128 B) */
+    uint8_t*                         best_len;       /* +176: out: best_len_raw[pos_end - pos_start] */
+    bulatlz_ht3_entry*               ht3;            /* +184: s3 only: (1 << (32 - ht3_shift))-entry 8B table {pos_p1, data4} */
+    uint32_t*                        short_dist;     /* +192: s3 only: out packed (short_len << 29) | dist (0 = invalid) */
+    uint32_t                         ht3_shift;      /* +200: s3 only: 32 - ht3_bits in [8 .. 31] */
+    uint32_t                         _pad;           /* +204: explicit alignment padding */
 } bulatlz_opt_parser_ctx;
 
-BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_ctx) == 184u, "bulatlz_opt_parser_ctx size mismatch with lib/asm/x64_abi.inc");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, src)       == 0u,   "bulatlz_opt_parser_ctx.src offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, matches)   == 8u,   "bulatlz_opt_parser_ctx.matches offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, prices)    == 16u,  "bulatlz_opt_parser_ctx.prices offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, cost_base) == 24u,  "bulatlz_opt_parser_ctx.cost_base offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, pos_start) == 32u,  "bulatlz_opt_parser_ctx.pos_start offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, pos_end)   == 36u,  "bulatlz_opt_parser_ctx.pos_end offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, match_idx) == 40u,  "bulatlz_opt_parser_ctx.match_idx offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, _pad)      == 44u,  "bulatlz_opt_parser_ctx._pad offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, dp)        == 48u,  "bulatlz_opt_parser_ctx.dp offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, best_len)  == 176u, "bulatlz_opt_parser_ctx.best_len offset mismatch");
+BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_ctx) == 208u, "bulatlz_opt_parser_ctx size mismatch with lib/asm/x64_abi.inc");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, src)            == 0u,   "bulatlz_opt_parser_ctx.src offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, matches)        == 8u,   "bulatlz_opt_parser_ctx.matches offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, prices)         == 16u,  "bulatlz_opt_parser_ctx.prices offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, cost_base)      == 24u,  "bulatlz_opt_parser_ctx.cost_base offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, pos_start)      == 32u,  "bulatlz_opt_parser_ctx.pos_start offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, pos_end)        == 36u,  "bulatlz_opt_parser_ctx.pos_end offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, match_idx)      == 40u,  "bulatlz_opt_parser_ctx.match_idx offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, short_max_dist) == 44u,  "bulatlz_opt_parser_ctx.short_max_dist offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, dp)             == 48u,  "bulatlz_opt_parser_ctx.dp offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, best_len)       == 176u, "bulatlz_opt_parser_ctx.best_len offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, ht3)            == 184u, "bulatlz_opt_parser_ctx.ht3 offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, short_dist)     == 192u, "bulatlz_opt_parser_ctx.short_dist offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, ht3_shift)      == 200u, "bulatlz_opt_parser_ctx.ht3_shift offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_ctx, _pad)           == 204u, "bulatlz_opt_parser_ctx._pad offset mismatch");
 
 typedef uint64_t (*bulatlz_opt_parser_deflate_kernel_fn)(bulatlz_opt_parser_ctx* ctx);
 
@@ -347,6 +421,10 @@ uint64_t bulatlz_asm_opt_parser_deflate_k2_avx2(bulatlz_opt_parser_ctx* ctx);
 uint64_t bulatlz_asm_opt_parser_deflate_k3_avx2(bulatlz_opt_parser_ctx* ctx);
 uint64_t bulatlz_asm_opt_parser_deflate_k4_avx2(bulatlz_opt_parser_ctx* ctx);
 uint64_t bulatlz_asm_opt_parser_deflate_k5_avx2(bulatlz_opt_parser_ctx* ctx);
+uint64_t bulatlz_asm_opt_parser_deflate_s3_k2_avx2(bulatlz_opt_parser_ctx* ctx);
+uint64_t bulatlz_asm_opt_parser_deflate_s3_k3_avx2(bulatlz_opt_parser_ctx* ctx);
+uint64_t bulatlz_asm_opt_parser_deflate_s3_k4_avx2(bulatlz_opt_parser_ctx* ctx);
+uint64_t bulatlz_asm_opt_parser_deflate_s3_k5_avx2(bulatlz_opt_parser_ctx* ctx);
 
 /* =============================================================================
  * lib/asm/avx2/opt-parser-zstd.asm
@@ -361,40 +439,6 @@ uint64_t bulatlz_asm_opt_parser_deflate_k5_avx2(bulatlz_opt_parser_ctx* ctx);
  *     bulatlz_asm_opt_parser_zstd_s3_k4_avx2
  *     bulatlz_asm_opt_parser_zstd_s3_k5_avx2
  * ============================================================================= */
-
-#define BULATLZ_HASH3_K32                 0x35A7BD00u /* (506832829u << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32) */
-#define BULATLZ_OPT_ZSTD_HT3_MIN_BITS     1u          /* 2 slots (16 B) */
-#define BULATLZ_OPT_ZSTD_HT3_MAX_BITS     24u         /* 16,777,216 slots (128 MiB; exact 3-byte bijection) */
-#define BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS 14u         /* 16,384 slots (128 KiB) */
-#define BULATLZ_OPT_ZSTD_SHORT_MAX_LEN    4u
-#define BULATLZ_OPT_ZSTD_SHORT_LEN_SHIFT  29u         /* bits 29..31 of short_dist[] hold short_len in [0..4] */
-#define BULATLZ_OPT_ZSTD_SHORT_DIST_MASK  0x1FFFFFFFu /* bits 0..28 of short_dist[] hold dist in [1..512 MiB - 1] */
-#define BULATLZ_OPT_ZSTD_SHORT_MAX_DIST   0x1FFFFFFFu /* inclusive cap for short-match distance (512 MiB - 1) */
-#define BULATLZ_OPT_ZSTD_S3_PREFETCH_DIST 2u          /* +2 lookahead prefetch in 2x-unrolled s3 ASM loop */
-#define BULATLZ_OPT_ZSTD_S3_ASM_MARGIN    5u          /* dword [src + pos + 2] reads up to pos + 5 (< pos_end + 5) */
-#define BULATLZ_OPT_ZSTD_HT3_WARMUP_MULT  8u          /* prefix warmup depth cap on reset: 8 * (1 << ht3_bits) */
-
-/* 8-byte Zstd Pass 3 3-byte short-match hash table slot. */
-typedef struct bulatlz_ht3_entry {
-    uint32_t pos_p1; /* +0: match_pos + 1 (0 = empty) */
-    uint32_t data4;  /* +4: raw little-endian 4 bytes at src[match_pos .. match_pos + 3] */
-} bulatlz_ht3_entry;
-
-BULATLZ_STATIC_ASSERT(sizeof(bulatlz_ht3_entry) == 8u, "bulatlz_ht3_entry size mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_ht3_entry, pos_p1) == 0u, "bulatlz_ht3_entry.pos_p1 offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_ht3_entry, data4)  == 4u, "bulatlz_ht3_entry.data4 offset mismatch");
-
-static inline uint32_t bulatlz_opt_zstd_ht3_entries(uint32_t ht3_bits) {
-    return 1u << ht3_bits;
-}
-
-static inline uint64_t bulatlz_opt_zstd_ht3_bytes(uint32_t ht3_bits) {
-    return (uint64_t)sizeof(bulatlz_ht3_entry) << ht3_bits;
-}
-
-static inline uint32_t bulatlz_opt_zstd_ht3_shift(uint32_t ht3_bits) {
-    return 32u - ht3_bits;
-}
 
 #define BULATLZ_OPT_ZSTD_MIN_LEN          3u
 #define BULATLZ_OPT_ZSTD_MAX_LEN          34u          /* Covers all 32 direct Zstd ML_Code 0..31 */
@@ -488,7 +532,7 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, inv_m)        == 
  *      Empty calls (`pos_start >= pos_end`) do not dereference `best_flags`.
  *   8. Additional preconditions for `s3` kernels (`bulatlz_asm_opt_parser_zstd_s3_k{2,3,4,5}_avx2`;
  *      ignored by pure `k{2,3,4,5}` kernels) when `pos_start < pos_end`:
- *        - `[src + pos_start .. src + pos_end + BULATLZ_OPT_ZSTD_S3_ASM_MARGIN)` (`pos_end + 5`)
+ *        - `[src + pos_start .. src + pos_end + BULATLZ_HT3_S3_ASM_MARGIN)` (`pos_end + 5`)
  *          MUST resolve to readable memory (dword loads at `src + pos` and prefetch lookahead
  *          `src + pos + 2`; zero overrun past `logical_end` when `pos_end <= logical_end - 5`).
  *        - `ht3_shift` MUST equal `32 - ht3_bits` in `[8 .. 31]` (`ht3_bits` in `[1 .. 24]`).
@@ -498,12 +542,12 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, inv_m)        == 
  *          store the genuine 4-byte sequence `src[match_pos .. match_pos + 3]` in `data4`
  *          (the ASM kernel never reads `src[match_pos]`).
  *        - `short_max_dist` specifies the inclusive maximum short-match distance
- *          (`0 .. BULATLZ_OPT_ZSTD_SHORT_MAX_DIST`, i.e., `<= 0x1FFFFFFF` = 512 MiB - 1).
+ *          (`0 .. BULATLZ_HT3_SHORT_MAX_DIST`, i.e., `<= 0x1FFFFFFF` = 512 MiB - 1).
  *        - `short_dist` must point to a writable buffer of at least `pos_end - pos_start` `uint32_t`
  *          entries; each `short_dist[pos - pos_start]` receives `0` on miss/out-of-dict or
- *          `((short_len << BULATLZ_OPT_ZSTD_SHORT_LEN_SHIFT) | dist)` with `short_len` in `{3, 4}`
- *          (or `0` when `< 3` bytes match) and `dist` in `[1 .. short_max_dist]`. Empty calls
- *          (`pos_start >= pos_end`) do not dereference `ht3` or `short_dist`.
+ *          `((short_len << BULATLZ_HT3_SHORT_LEN_SHIFT) | dist)` with `short_len` in `[0 .. 4]`
+ *          and `dist` in `[1 .. short_max_dist]`. Empty calls (`pos_start >= pos_end`) do not
+ *          dereference `ht3` or `short_dist`.
  */
 typedef struct bulatlz_opt_parser_zstd_ctx {
     const uint8_t*                        src;            /* +0:   input byte buffer */

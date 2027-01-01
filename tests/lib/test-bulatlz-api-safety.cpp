@@ -8,7 +8,7 @@
 //   - test_unaligned_and_large_multiblock  : unaligned +1/+3/+7 src/dst & multi-step slices (pass 1..4) and >128 KiB blocks
 //   - test_guard_page_overrun_and_dst_bounds: PAGE_NOACCESS / PROT_NONE guard pages flush before buf[0] (virtual-base
 //                                             & Pass 2 prefetch safety), after src (src_overrun == 0 and partial/128,
-//                                             incl. Zstd N=3 ht3_bits {1, 14, 18}), and after dst+dst_cap across single/multi-step
+//                                             incl. DEFLATE & Zstd N=3 ht3_bits {1, 13/14, 18}), and after dst+dst_cap across single/multi-step
 
 #include <algorithm>
 #include <atomic>
@@ -89,6 +89,9 @@ void test_multithreaded_compress() {
                     w.params.min_match_len = 3u;
                     w.params.ht3_bits      = (t == 0u) ? 10u : 18u;
                 }
+            } else if (t == 1u || t == 3u) {
+                w.params.min_match_len = 3u;
+                w.params.ht3_bits      = (t == 1u) ? 10u : 18u;
             }
 
             w.payload = make_text_like(configs[t].payload_size + static_cast<size_t>(s) * 2048u,
@@ -543,9 +546,6 @@ void test_guard_page_overrun_and_dst_bounds() {
 
             for (size_t ci = 0u; ci < 2u; ++ci) {
                 for (size_t ni = 0u; ni < 3u; ++ni) {
-                    if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
-                        continue;
-                    }
                     for (size_t wi = 0u; wi < 3u; ++wi) {
                         for (size_t mi = 0u; mi < 2u; ++mi) {
                             const uint32_t max_lens[3] = {ms[mi], (codecs[ci] == BULATLZ_CODEC_DEFLATE) ? 258u : 256u, 65536u};
@@ -624,9 +624,6 @@ void test_guard_page_overrun_and_dst_bounds() {
             const size_t sz = edge_sizes[si];
             for (size_t ci = 0u; ci < 2u; ++ci) {
                 for (size_t ni = 0u; ni < 3u; ++ni) {
-                    if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
-                        continue;
-                    }
                     for (size_t wi = 0u; wi < 3u; ++wi) {
                         bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                         p.min_match_len   = ns[ni];
@@ -668,28 +665,33 @@ void test_guard_page_overrun_and_dst_bounds() {
             }
         }
 
-        // Sweep all 14 partial src_overrun thresholds on a fixed 512 B payload across all Zstd (N, W) x M
+        // Sweep all 14 partial src_overrun thresholds on a fixed 512 B payload across both codecs (N, W) x M
         for (size_t oi = 0u; oi < sizeof(partial_ovs) / sizeof(partial_ovs[0]); ++oi) {
             const size_t ov = partial_ovs[oi];
-            for (size_t ni = 0u; ni < 3u; ++ni) {
-                for (size_t wi = 0u; wi < 3u; ++wi) {
-                    bulatlz::Params p = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
-                    p.min_match_len   = ns[ni];
-                    p.chain_len       = ws[wi];
-                    p.fast_match_len  = (oi & 1u) ? 64u : 32u;
-                    p.max_match_len   = 65536u;
-                    p.hash_bits       = 8u;
-                    const size_t sz   = 512u;
-                    uint8_t* src_ptr  = src_guard.tail_aligned(sz + ov);
-                    std::memcpy(src_ptr, text.data(), sz);
-                    if (ov > 0u) {
-                        std::memset(src_ptr + sz, 0xCC, ov);
+            for (size_t ci = 0u; ci < 2u; ++ci) {
+                for (size_t ni = 0u; ni < 3u; ++ni) {
+                    if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] != 3u) {
+                        continue;
                     }
-                    const size_t dst_cap = bulatlz::compress_bound(p, sz);
-                    uint8_t*     dst_ptr = dst_guard.tail_aligned(dst_cap);
-                    size_t       out_sz  = 0u;
-                    assert(comp.compress(p, src_ptr, sz, ov, dst_ptr, dst_cap, out_sz) == BULATLZ_OK);
-                    assert(out_sz > 0u && out_sz <= dst_cap);
+                    for (size_t wi = 0u; wi < 3u; ++wi) {
+                        bulatlz::Params p = bulatlz::default_params(codecs[ci]);
+                        p.min_match_len   = ns[ni];
+                        p.chain_len       = ws[wi];
+                        p.fast_match_len  = (oi & 1u) ? 64u : 32u;
+                        p.max_match_len   = (codecs[ci] == BULATLZ_CODEC_DEFLATE) ? 258u : 65536u;
+                        p.hash_bits       = 8u;
+                        const size_t sz   = 512u;
+                        uint8_t* src_ptr  = src_guard.tail_aligned(sz + ov);
+                        std::memcpy(src_ptr, text.data(), sz);
+                        if (ov > 0u) {
+                            std::memset(src_ptr + sz, 0xCC, ov);
+                        }
+                        const size_t dst_cap = bulatlz::compress_bound(p, sz);
+                        uint8_t*     dst_ptr = dst_guard.tail_aligned(dst_cap);
+                        size_t       out_sz  = 0u;
+                        assert(comp.compress(p, src_ptr, sz, ov, dst_ptr, dst_cap, out_sz) == BULATLZ_OK);
+                        assert(out_sz > 0u && out_sz <= dst_cap);
+                    }
                 }
             }
         }
@@ -703,9 +705,6 @@ void test_guard_page_overrun_and_dst_bounds() {
 
             for (size_t ci = 0u; ci < 2u; ++ci) {
                 for (size_t ni = 0u; ni < 3u; ++ni) {
-                    if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
-                        continue;
-                    }
                     for (size_t wi = 0u; wi < 3u; ++wi) {
                         const size_t ov_modes[2] = {0u, 128u};
                         for (size_t omi = 0u; omi < 2u; ++omi) {
@@ -716,8 +715,8 @@ void test_guard_page_overrun_and_dst_bounds() {
                             p.dict_size       = 4096u;
                             p.block_size      = 4096u;
                             p.hash_bits       = 8u;
-                            if (codecs[ci] == BULATLZ_CODEC_ZSTD && ns[ni] == 3u) {
-                                static const uint32_t kHt3Bits[3] = {1u, 14u, 18u};
+                            if (ns[ni] == 3u) {
+                                static const uint32_t kHt3Bits[3] = {1u, 13u, 18u};
                                 p.ht3_bits                        = kHt3Bits[wi];
                             }
                             const size_t ov   = ov_modes[omi];
@@ -807,9 +806,6 @@ void test_guard_page_overrun_and_dst_bounds() {
                 const size_t tiny_chunk_sizes[] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 32u, 64u, 71u};
                 for (size_t ci = 0u; ci < 2u; ++ci) {
                     for (size_t ni = 0u; ni < 3u; ++ni) {
-                        if (codecs[ci] == BULATLZ_CODEC_DEFLATE && ns[ni] == 3u) {
-                            continue;
-                        }
                         for (size_t wi = 0u; wi < 3u; ++wi) {
                             bulatlz::Params p = bulatlz::default_params(codecs[ci]);
                             p.min_match_len   = ns[ni];
@@ -817,8 +813,8 @@ void test_guard_page_overrun_and_dst_bounds() {
                             p.dict_size       = 4096u;
                             p.block_size      = 4096u;
                             p.hash_bits       = 8u;
-                            if (codecs[ci] == BULATLZ_CODEC_ZSTD && ns[ni] == 3u) {
-                                static const uint32_t kHt3Bits[3] = {1u, 14u, 18u};
+                            if (ns[ni] == 3u) {
+                                static const uint32_t kHt3Bits[3] = {1u, 13u, 18u};
                                 p.ht3_bits                        = kHt3Bits[wi];
                             }
 

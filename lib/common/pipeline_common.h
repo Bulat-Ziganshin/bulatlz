@@ -38,6 +38,7 @@ typedef struct bulatlz_level_preset {
 typedef struct bulatlz_codec_spec {
     uint32_t    default_dict_size;
     uint32_t    default_min_match_len;
+    uint32_t    pass1_min_match_len_for_n3;
     uint32_t    default_max_match_len;
     uint32_t    default_block_size;
     uint32_t    default_chain_len;
@@ -158,7 +159,7 @@ static inline uint32_t bulatlz_calc_ht3_bits(uint64_t target_bytes) {
     const uint64_t raw_entries = (div_entries > 2u) ? div_entries : 2u;
     const uint64_t entries     = bulatlz_next_pow2(raw_entries);
     const uint32_t bits        = bulatlz_ctz64(entries);
-    return (bits > BULATLZ_OPT_ZSTD_HT3_MAX_BITS) ? BULATLZ_OPT_ZSTD_HT3_MAX_BITS : bits;
+    return (bits > BULATLZ_HT3_MAX_BITS) ? BULATLZ_HT3_MAX_BITS : bits;
 }
 
 static inline void bulatlz_ws_mark_table_dirty(bulatlz_mf_workspace* ws) {
@@ -294,20 +295,20 @@ void bulatlz_mf_run_pass1_or_pass2(const bulatlz_mf_runner* r,
                                    bulatlz_mf_stats*        stats);
 
 static inline uint32_t bulatlz_ht3_genuine_end(uint32_t logical_end) {
-    return (logical_end >= BULATLZ_OPT_ZSTD_SHORT_MAX_LEN)
-               ? (logical_end - (BULATLZ_OPT_ZSTD_SHORT_MAX_LEN - 1u))
+    return (logical_end >= BULATLZ_HT3_SHORT_MAX_LEN)
+               ? (logical_end - (BULATLZ_HT3_SHORT_MAX_LEN - 1u))
                : 0u;
 }
 
 static inline uint32_t bulatlz_ht3_safe_asm_end(uint32_t logical_end) {
-    return (logical_end > BULATLZ_OPT_ZSTD_S3_ASM_MARGIN)
-               ? (logical_end - BULATLZ_OPT_ZSTD_S3_ASM_MARGIN)
+    return (logical_end > BULATLZ_HT3_S3_ASM_MARGIN)
+               ? (logical_end - BULATLZ_HT3_S3_ASM_MARGIN)
                : 0u;
 }
 
 static inline uint32_t bulatlz_ht3_short_max_dist(uint32_t dict_size) {
     const uint32_t raw = (dict_size > 1u) ? (dict_size - 1u) : 0u;
-    return (raw < BULATLZ_OPT_ZSTD_SHORT_MAX_DIST) ? raw : BULATLZ_OPT_ZSTD_SHORT_MAX_DIST;
+    return (raw < BULATLZ_HT3_SHORT_MAX_DIST) ? raw : BULATLZ_HT3_SHORT_MAX_DIST;
 }
 
 static inline void bulatlz_ws_record_ht3_hashed(bulatlz_mf_workspace* ws,
@@ -326,7 +327,7 @@ static inline void bulatlz_ws_record_ht3_hashed(bulatlz_mf_workspace* ws,
 
 /*
  * Safe scalar C step for a single trailing position in the 8-byte `ht3` table
- * (`pos >= logical_end - BULATLZ_OPT_ZSTD_S3_ASM_MARGIN`), matching the ASM
+ * (`pos >= logical_end - BULATLZ_HT3_S3_ASM_MARGIN`), matching the ASM
  * `{pos_p1, data4}` contract without reading past `logical_end`.
  * Inserts into `ht3` only when `avail >= 4` so every slot stores 4 genuine bytes;
  * at `avail == 3`, performs a lookup-only check clamped to 3 bytes.
@@ -353,7 +354,7 @@ static inline uint32_t bulatlz_ht3_step_tail_c(bulatlz_ht3_entry* ht3,
         const uint32_t          h   = (uint32_t)(v3 * BULATLZ_HASH3_K32) >> ht3_shift;
         const bulatlz_ht3_entry old = ht3[h];
         uint32_t                cur4;
-        if (avail >= BULATLZ_OPT_ZSTD_SHORT_MAX_LEN) {
+        if (avail >= BULATLZ_HT3_SHORT_MAX_LEN) {
             memcpy(&cur4, pc, sizeof(cur4));
             ht3[h].pos_p1 = pos + 1u;
             ht3[h].data4  = cur4;
@@ -372,7 +373,7 @@ static inline uint32_t bulatlz_ht3_step_tail_c(bulatlz_ht3_entry* ht3,
                     *out_dist = dist;
                     *out_len  = slen;
                 }
-                return (slen << BULATLZ_OPT_ZSTD_SHORT_LEN_SHIFT) | dist;
+                return (slen << BULATLZ_HT3_SHORT_LEN_SHIFT) | dist;
             }
         }
     }

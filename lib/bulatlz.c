@@ -138,7 +138,7 @@ BULATLZ_API bulatlz_status bulatlz_params_init_level(bulatlz_params* params,
 
     if (preset->ht3_bits != 0u) {
         if (src_size == 0u) {
-            ht3_bits = BULATLZ_OPT_ZSTD_HT3_MIN_BITS;
+            ht3_bits = BULATLZ_HT3_MIN_BITS;
         } else if (src_size != BULATLZ_CONTENTSIZE_UNKNOWN &&
                    src_size < ((uint64_t)1u << preset->ht3_bits)) {
             const uint64_t floor_sz    = (src_size > 1024u) ? src_size : 1024u;

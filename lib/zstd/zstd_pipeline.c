@@ -8,28 +8,29 @@
 #define BULATLZ_ZSTD_MAX_DICT_SIZE ((uint32_t)1u << BZS_MAX_WINDOW_LOG) /* 2 GiB */
 
 static const bulatlz_codec_spec k_zstd_spec = {
-    (1u << 20),                   /* default_dict_size (1 MiB) */
-    3u,                           /* default_min_match_len */
-    256u,                         /* default_max_match_len */
-    (uint32_t)BZS_MAX_BLOCK_SIZE, /* default_block_size (128 KiB) */
-    8u,                           /* default_chain_len */
-    32u,                               /* default_fast_match_len */
-    3u,                                /* default_parser_k */
-    2u,                                /* default_parser_k_w8 */
-    BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS, /* default_ht3_bits (14 = 128 KiB) */
-    (1u << 20),                        /* default_hash_budget (1 MiB) */
-    true,                         /* hash_budget_scales_with_dict */
-    BULATLZ_ZSTD_MAX_DICT_SIZE,   /* max_dict_size (2 GiB) */
-    false,                        /* dict_limit_pass4_only */
+    (1u << 20),                    /* default_dict_size (1 MiB) */
+    3u,                            /* default_min_match_len */
+    5u,                            /* pass1_min_match_len_for_n3 */
+    256u,                          /* default_max_match_len */
+    (uint32_t)BZS_MAX_BLOCK_SIZE,  /* default_block_size (128 KiB) */
+    8u,                            /* default_chain_len */
+    32u,                           /* default_fast_match_len */
+    3u,                            /* default_parser_k */
+    2u,                            /* default_parser_k_w8 */
+    BULATLZ_ZSTD_HT3_DEFAULT_BITS, /* default_ht3_bits (14 = 128 KiB) */
+    (1u << 20),                    /* default_hash_budget (1 MiB) */
+    true,                          /* hash_budget_scales_with_dict */
+    BULATLZ_ZSTD_MAX_DICT_SIZE,    /* max_dict_size (2 GiB) */
+    false,                         /* dict_limit_pass4_only */
     "Zstd dict_size exceeds 2 GiB limit",
-    (uint32_t)BZS_MAX_BLOCK_SIZE, /* max_block_size (128 KiB) */
-    false,                        /* block_limit_pass4_only */
+    (uint32_t)BZS_MAX_BLOCK_SIZE,  /* max_block_size (128 KiB) */
+    false,                         /* block_limit_pass4_only */
     "Zstd block_size exceeds 131072 bytes",
     "Zstd output buffer overflow",
-    true,                         /* supports_content_checksum */
-    false,                        /* flush_emits_bytes */
-    true,                         /* supports_raw_blocks */
-    true                          /* supports_min_match_3 */
+    true,                          /* supports_content_checksum */
+    false,                         /* flush_emits_bytes */
+    true,                          /* supports_raw_blocks */
+    true                           /* supports_min_match_3 */
 };
 
 /*
@@ -40,21 +41,21 @@ static const bulatlz_codec_spec k_zstd_spec = {
  */
 static const bulatlz_level_preset k_zstd_level_presets[BULATLZ_NUM_LEVELS] = {
     /* 8:  2 MiB dict,  4 MiB table, W=8  (hash_bits=16, hlog=19, K=2, ht3=128 KiB) */
-    {2u << 20, (uint64_t)4u  << 20,  8u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    {2u << 20, (uint64_t)4u  << 20,  8u, BULATLZ_ZSTD_HT3_DEFAULT_BITS},
     /* 9:  4 MiB dict,  8 MiB table, W=8  (hash_bits=17, hlog=20, K=2, ht3=128 KiB) */
-    {4u << 20, (uint64_t)8u  << 20,  8u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    {4u << 20, (uint64_t)8u  << 20,  8u, BULATLZ_ZSTD_HT3_DEFAULT_BITS},
     /* 10: 4 MiB dict, 16 MiB table, W=8  (hash_bits=18, hlog=21, K=2, ht3=128 KiB) */
-    {4u << 20, (uint64_t)16u << 20,  8u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    {4u << 20, (uint64_t)16u << 20,  8u, BULATLZ_ZSTD_HT3_DEFAULT_BITS},
     /* 11: 4 MiB dict, 16 MiB table, W=16 (hash_bits=17, hlog=21, K=3, ht3=128 KiB) */
-    {4u << 20, (uint64_t)16u << 20, 16u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    {4u << 20, (uint64_t)16u << 20, 16u, BULATLZ_ZSTD_HT3_DEFAULT_BITS},
     /* 12: 4 MiB dict, 32 MiB table, W=16 (hash_bits=18, hlog=22, K=3, ht3=128 KiB) */
-    {4u << 20, (uint64_t)32u << 20, 16u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    {4u << 20, (uint64_t)32u << 20, 16u, BULATLZ_ZSTD_HT3_DEFAULT_BITS},
     /* 13: 4 MiB dict, 32 MiB table, W=16 (hash_bits=18, hlog=22, K=3, ht3=128 KiB) */
-    {4u << 20, (uint64_t)32u << 20, 16u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    {4u << 20, (uint64_t)32u << 20, 16u, BULATLZ_ZSTD_HT3_DEFAULT_BITS},
     /* 14: 4 MiB dict, 32 MiB table, W=32 (hash_bits=17, hlog=22, K=3, ht3=128 KiB) */
-    {4u << 20, (uint64_t)32u << 20, 32u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS},
+    {4u << 20, (uint64_t)32u << 20, 32u, BULATLZ_ZSTD_HT3_DEFAULT_BITS},
     /* 15: 4 MiB dict, 64 MiB table, W=32 (hash_bits=18, hlog=23, K=3, ht3=128 KiB) */
-    {4u << 20, (uint64_t)64u << 20, 32u, BULATLZ_OPT_ZSTD_HT3_DEFAULT_BITS}
+    {4u << 20, (uint64_t)64u << 20, 32u, BULATLZ_ZSTD_HT3_DEFAULT_BITS}
 };
 
 static const uint8_t k_zstd_ll_extra_bits[BULATLZ_ZSTD_NUM_LL_CODES] = {
@@ -400,10 +401,10 @@ bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                     
             }
         }
         m_idx = scan;
-        if (short_dist != NULL && len <= BULATLZ_OPT_ZSTD_SHORT_MAX_LEN) {
+        if (short_dist != NULL && len <= BULATLZ_HT3_SHORT_MAX_LEN) {
             const uint32_t sv = short_dist[cur];
-            if ((sv >> BULATLZ_OPT_ZSTD_SHORT_LEN_SHIFT) >= len) {
-                const uint32_t sdist = sv & BULATLZ_OPT_ZSTD_SHORT_DIST_MASK;
+            if ((sv >> BULATLZ_HT3_SHORT_LEN_SHIFT) >= len) {
+                const uint32_t sdist = sv & BULATLZ_HT3_SHORT_DIST_MASK;
                 const uint32_t price = prices->of_prices_lz[bulatlz_zstd_of_lz_index(sdist)];
                 if (price < best_price) {
                     best_price = price;
@@ -583,7 +584,7 @@ static bulatlz_status zstd_begin_chunk(bulatlz_mf_workspace*          ws,
 
 /*
  * Bit-exact scalar C tail for the last <= 5 positions of a chunk
- * (`pos >= logical_end - BULATLZ_OPT_ZSTD_S3_ASM_MARGIN`), matching the 8-byte
+ * (`pos >= logical_end - BULATLZ_HT3_S3_ASM_MARGIN`), matching the 8-byte
  * `{pos_p1, data4}` ASM kernel without reading past `logical_end`.
  */
 static uint64_t zstd_opt_parser_s3_tail_c(bulatlz_opt_parser_zstd_ctx* ctx,

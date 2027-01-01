@@ -49,6 +49,7 @@ void test_cli_help_version_and_cparams(const fs::path& blz_exe, const fs::path& 
     assert(H.stdout_text().find("ht3=S") != std::string::npos);
     assert(H.stdout_text().find("ht3Log=N, ht3Bits=N") != std::string::npos);
     assert(H.stdout_text().find("ht3=128 KiB") != std::string::npos);
+    assert(H.stdout_text().find("ht3=64 KiB") != std::string::npos);
     assert(H.stdout_text().find("parserK=K, k=K, K=K     Pass 3 inline matches per position (2..5;") != std::string::npos);
     assert(H.stdout_text().find("Built-in raw DEFLATE levels") != std::string::npos);
     assert(H.stdout_text().find("hash=128 KiB") != std::string::npos);
@@ -153,12 +154,25 @@ void test_cli_help_version_and_cparams(const fs::path& blz_exe, const fs::path& 
 
     const CmdResult cp_def_tiny = run_blz(blz_exe, tmp_dir, {"--deflate", "--show-default-cparams", tiny_cp_p.string()});
     assert(cp_def_tiny.exit_code == 0 && cp_def_tiny.stdout_text().find("wlog=10)") != std::string::npos);
-    assert(cp_def_tiny.stdout_text().find("ht3_table") == std::string::npos);
+    assert(cp_def_tiny.stdout_text().find("ht3_table      : 8,192 bytes (8 KiB, entries=1,024, ht3_bits=10)") != std::string::npos);
 
     const CmdResult cp_def_default = run_blz(blz_exe, tmp_dir, {"--deflate", "--show-default-cparams", "-8"});
     assert(cp_def_default.exit_code == 0 && cp_def_default.stdout_text().find("wlog=15)") != std::string::npos);
     assert(cp_def_default.stdout_text().find("parser_k       : 3") != std::string::npos);
-    assert(cp_def_default.stdout_text().find("ht3_table") == std::string::npos);
+    assert(cp_def_default.stdout_text().find("ht3_table      : 65,536 bytes (64 KiB, entries=8,192, ht3_bits=13)") != std::string::npos);
+
+    const CmdResult cp_def_ht3_128k = run_blz(
+        blz_exe, tmp_dir, {"--deflate", "--blz=ht3=128k", "--show-default-cparams"});
+    assert(cp_def_ht3_128k.exit_code == 0
+           && cp_def_ht3_128k.stdout_text().find("ht3_table      : 131,072 bytes (128 KiB, entries=16,384, ht3_bits=14)") != std::string::npos);
+
+    const CmdResult cp_def_mml4 = run_blz(
+        blz_exe, tmp_dir, {"--deflate", "--blz=mml=4", "--show-default-cparams"});
+    assert(cp_def_mml4.exit_code == 0 && cp_def_mml4.stdout_text().find("ht3_table") == std::string::npos);
+
+    const CmdResult cp_def_mml5 = run_blz(
+        blz_exe, tmp_dir, {"--deflate", "--blz=mml=5,ht3=256k", "--show-default-cparams"});
+    assert(cp_def_mml5.exit_code == 0 && cp_def_mml5.stdout_text().find("ht3_table") == std::string::npos);
 
     const CmdResult cp_mml4 = run_blz(blz_exe, tmp_dir, {"--show-default-cparams", "--zstd=mml=4"});
     assert(cp_mml4.exit_code == 0 && cp_mml4.stdout_text().find("ht3_table") == std::string::npos);
@@ -170,8 +184,7 @@ void test_cli_help_version_and_cparams(const fs::path& blz_exe, const fs::path& 
     assert(cp_ht3_128m.exit_code == 0
            && cp_ht3_128m.stdout_text().find("ht3_table      : 134,217,728 bytes (128 MiB, entries=16,777,216, ht3_bits=24)") != std::string::npos);
 
-    assert(run_blz(blz_exe, tmp_dir, {"--deflate", "--blz=ht3=64k", "--show-default-cparams"}).exit_code != 0);
-    assert(run_blz(blz_exe, tmp_dir, {"--zstd=ht3Log=14", "--deflate", "--show-default-cparams"}).exit_code != 0);
+    assert(run_blz(blz_exe, tmp_dir, {"--deflate", "--blz=ht3=129m", "--show-default-cparams"}).exit_code != 0);
     assert(run_blz(blz_exe, tmp_dir, {"--zstd=ht3=129m", "--show-default-cparams"}).exit_code != 0);
 
     const CmdResult cp_d4k_b128k_nofile = run_blz(
@@ -237,9 +250,9 @@ void test_cli_compress_levels_and_edges(const fs::path&             blz_exe,
     for (int lvl : {8, 11, 15}) {
         const fs::path  out_p = tmp_dir / ("def_" + std::to_string(lvl) + ".deflate");
         const CmdResult r     = run_blz(blz_exe, tmp_dir,
-                                        {"--deflate", "-" + std::to_string(lvl), "-o", out_p.string(),
+                                        {"--deflate", "-v", "-" + std::to_string(lvl), "-o", out_p.string(),
                                          sample_path.string()});
-        assert(r.exit_code == 0);
+        assert(r.exit_code == 0 && r.stderr_text.find("ht3=64 KiB") != std::string::npos);
         const std::vector<uint8_t> compressed = read_bytes(out_p);
         assert(!compressed.empty());
 #ifdef BULATLZ_HAS_ZLIB
@@ -252,9 +265,25 @@ void test_cli_compress_levels_and_edges(const fs::path&             blz_exe,
         write_bytes(d_in, make_text_like(40000u, 77u));
         const CmdResult r = run_blz(blz_exe, tmp_dir,
                                     {"--format=deflate", "-v", "--blz=d=32k,h=256k,w=16,b=65536", d_in.string()});
-        assert(r.exit_code == 0 && fs::exists(d_out) && r.stderr_text.find("ht3=") == std::string::npos);
+        assert(r.exit_code == 0 && fs::exists(d_out) && r.stderr_text.find("ht3=64 KiB") != std::string::npos);
 #ifdef BULATLZ_HAS_ZLIB
         verify_deflate_raw(read_bytes(d_out), read_bytes(d_in));
+#endif
+
+        const fs::path  d_ht3_out = tmp_dir / "def_ht3_128k.deflate";
+        const CmdResult r_dht3    = run_blz(
+            blz_exe, tmp_dir, {"--deflate", "-8", "-v", "--blz=ht3=128k", "-o", d_ht3_out.string(), d_in.string()});
+        assert(r_dht3.exit_code == 0 && r_dht3.stderr_text.find("ht3=128 KiB") != std::string::npos);
+#ifdef BULATLZ_HAS_ZLIB
+        verify_deflate_raw(read_bytes(d_ht3_out), read_bytes(d_in));
+#endif
+
+        const fs::path  d_n4_out = tmp_dir / "def_n4.deflate";
+        const CmdResult r_dn4    = run_blz(
+            blz_exe, tmp_dir, {"--deflate", "-8", "-v", "--blz=mml=4", "-o", d_n4_out.string(), d_in.string()});
+        assert(r_dn4.exit_code == 0 && r_dn4.stderr_text.find("ht3=") == std::string::npos);
+#ifdef BULATLZ_HAS_ZLIB
+        verify_deflate_raw(read_bytes(d_n4_out), read_bytes(d_in));
 #endif
     }
 
@@ -361,8 +390,15 @@ void test_cli_compress_levels_and_edges(const fs::path&             blz_exe,
             verify_zstd_single_frame(read_bytes(zst_p), kv.second);
 #endif
 
-            const CmdResult rd = run_blz(blz_exe, tmp_dir, {"--deflate", "-o", def_p.string(), in_p.string()});
+            const CmdResult rd = run_blz(
+                blz_exe, tmp_dir,
+                kv.first == "len64"
+                    ? std::vector<std::string>{"--deflate", "-v", "-o", def_p.string(), in_p.string()}
+                    : std::vector<std::string>{"--deflate", "-o", def_p.string(), in_p.string()});
             assert(rd.exit_code == 0);
+            if (kv.first == "len64") {
+                assert(rd.stderr_text.find("ht3=8 KiB") != std::string::npos);
+            }
 #ifdef BULATLZ_HAS_ZLIB
             verify_deflate_raw(read_bytes(def_p), kv.second);
 #endif

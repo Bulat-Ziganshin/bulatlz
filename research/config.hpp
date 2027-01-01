@@ -52,7 +52,7 @@ struct Options {
     uint32_t asm_pass       = 0;          // -pass<N> (0=off, 1=Pass1, 2=Pass1..2, 3=Pass1..3, 4=full encode)
     uint32_t pass2_fast_len       = 32;         // -x (ASM Pass 2 fast compare width: 32 or 64)
     uint32_t opt_parser_k         = 0;          // -k (ASM Pass 3 inline matches per position: 2..5; 0 = auto)
-    uint64_t opt_parser_ht3_bytes = 0;          // -ht3 (ASM Zstd Pass 3 short-match table bytes; 0 = default 128 KiB)
+    uint64_t opt_parser_ht3_bytes = 0;          // -ht3 (ASM Pass 3 short-match table bytes; 0 = default: 128 KiB Zstd, 64 KiB DEFLATE)
     bool     deflate_codec  = false;      // enabled implicitly by -o without -zstd (real raw RFC 1951 DEFLATE)
     bool     zstd_codec     = false;      // -zstd: use Zstd price model (and libzstd encoder with -o)
     const char* output_filename = nullptr; // -o<file> (output raw DEFLATE or .zst stream file)
@@ -87,7 +87,7 @@ inline void print_usage(const char* prog) {
         "  -o<file>   write compressed stream to <file> (DEFLATE by default, or .zst with -zstd)\n"
         "  -x<N>      ASM Pass 2 fast compare width M: 32 or 64 (default: 32)\n"
         "  -k<N>      ASM Pass 3 inline matches per position K: 2..5 (default: auto; 2 for Zstd W=8, 3 otherwise)\n"
-        "  -ht3<S>    ASM Zstd Pass 3 short-match table size, rounded to 2^N (default: 128k, max: 128m; bare N means 2^N)\n"
+        "  -ht3<S>    ASM Pass 3 short-match table size (N=3), rounded to 2^N (default: 128k Zstd / 64k DEFLATE, max: 128m; bare N means 2^N)\n"
         , prog);
 }
 

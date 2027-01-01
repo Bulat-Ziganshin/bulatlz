@@ -377,7 +377,7 @@ inline bool build_level_jobs(const Options&         opts,
         const BenchChunk&      ch = workload.chunks[c];
         const bulatlz::Params& cp = entry.chunk_params[c];
 
-        const uint64_t ht3_tb     = (cp.codec == BULATLZ_CODEC_ZSTD && cp.min_match_len == 3u)
+        const uint64_t ht3_tb     = (cp.min_match_len == 3u)
                                         ? ht3_table_bytes(cp.ht3_bits)
                                         : 0u;
         const uint64_t tb         = hash_table_bytes(cp.hash_bits, cp.chain_len) + ht3_tb;
@@ -902,9 +902,7 @@ inline bool bench_workload(const Options&            opts,
             const uint64_t         table_bytes = hash_table_bytes(p.hash_bits, p.chain_len);
             const uint32_t         slog        = chain_log2(p.chain_len);
             const uint32_t         hlog        = p.hash_bits + slog;
-            const std::string      ht3_tag     = (p.codec == BULATLZ_CODEC_ZSTD
-                                                  && p.min_match_len == 3u
-                                                  && p.ht3_bits > 0u)
+            const std::string      ht3_tag     = (p.min_match_len == 3u && p.ht3_bits > 0u)
                                                      ? (" ht3=" + format_bytes_human(ht3_table_bytes(p.ht3_bits)))
                                                      : std::string();
             const char* const      csum_tag    = (p.codec == BULATLZ_CODEC_ZSTD)

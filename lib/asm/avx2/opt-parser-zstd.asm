@@ -132,12 +132,12 @@ INIT_YMM avx2
     vpor    m14, m14, [r8 + r2*4 + OptParserZstdPrices.inv_m + OPT_PARSER_INV_M_ZERO_OFF] ; len 3..short_len
     vpminuw m12, m12, m14                           ; d16_0 = min(pass2 d16_0, short d16_0)
 
-    shl     r2d, OPT_ZSTD_SHORT_LEN_PACK_SHL        ; (short_len * 8) << 26 == short_len << 29
+    shl     r2d, OPT_HT3_SHORT_LEN_PACK_SHL         ; (short_len * 8) << 26 == short_len << 29
     or      r3d, r2d                                ; packed (short_len << 29) | dist (0 if invalid)
     mov     dword [r14 + r0*4], r3d                 ; store short_dist[cur_pos - pos_start]
 
 %if (%2) != 0
-    imul    r3d, dword [r11 + r0 + OPT_ZSTD_S3_PREFETCH_DIST], HASH3_K32 ; ZSTD_hash3 (byte 3 drops out mod 2^32)
+    imul    r3d, dword [r11 + r0 + OPT_HT3_S3_PREFETCH_DIST], HASH3_K32 ; ZSTD_hash3 (byte 3 drops out mod 2^32)
     mov     r4d, dword [rsp + 44]                   ; ht3_shift = 32 - ht3_bits in [8..31]
     shrx    r3d, r3d, r4d                           ; h(cur_pos + 2)
     prefetcht0 [r13 + r3*8]                         ; prefetch ht3[h(cur_pos + 2)] (~40-46c ahead)

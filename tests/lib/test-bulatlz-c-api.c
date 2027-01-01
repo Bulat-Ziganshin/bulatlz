@@ -77,10 +77,10 @@ int main(void) {
     assert(params.codec == BULATLZ_CODEC_DEFLATE);
     assert(params.pass == BULATLZ_PASS_ENCODE);
     assert(params.isa == BULATLZ_ISA_AUTO);
-    assert(params.min_match_len == 4u);
+    assert(params.min_match_len == 3u);
     assert(params.parser_k == 3u);
     assert(params.content_checksum == 0u);
-    assert(params.ht3_bits == 0u);
+    assert(params.ht3_bits == 13u);
     assert(bulatlz_recommended_input_overrun(NULL) == 0u);
     {
         bulatlz_params op;
@@ -136,12 +136,16 @@ int main(void) {
         assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_ZSTD, 8, BULATLZ_CONTENTSIZE_UNKNOWN) == BULATLZ_OK);
         assert(lp.chain_len == 8u && lp.parser_k == 2u && lp.ht3_bits == 14u);
         assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_DEFLATE, 8, BULATLZ_CONTENTSIZE_UNKNOWN) == BULATLZ_OK);
-        assert(lp.chain_len == 8u && lp.parser_k == 3u && lp.ht3_bits == 0u);
+        assert(lp.chain_len == 8u && lp.min_match_len == 3u && lp.parser_k == 3u && lp.ht3_bits == 13u);
 
         assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_ZSTD, 15, 0u) == BULATLZ_OK);
         assert(lp.dict_size == 1u && lp.hash_bits == 1u && lp.ht3_bits == 1u);
+        assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_DEFLATE, 15, 0u) == BULATLZ_OK);
+        assert(lp.dict_size == 1u && lp.hash_bits == 1u && lp.ht3_bits == 1u);
         assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_DEFLATE, 15, 4096u) == BULATLZ_OK);
-        assert(lp.ht3_bits == 0u);
+        assert(lp.ht3_bits == 12u);
+        assert(bulatlz_params_init_level(&lp, BULATLZ_CODEC_DEFLATE, 15, 4097u) == BULATLZ_OK);
+        assert(lp.ht3_bits == 13u);
     }
 
     assert(BULATLZ_ERR_INVALID_STATE == 7);
@@ -270,11 +274,11 @@ int main(void) {
         bad.min_match_len = 2u;
         assert(bulatlz_cctx_prepare(cctx, &bad, 0u) == BULATLZ_ERR_INVALID_PARAM);
         assert(strlen(bulatlz_cctx_error_message(cctx)) > 0u);
-        bad.min_match_len = 3u; /* DEFLATE rejects min_match_len == 3 */
+        bad.min_match_len = 6u;
         assert(bulatlz_cctx_prepare(cctx, &bad, 0u) == BULATLZ_ERR_INVALID_PARAM);
         assert(strlen(bulatlz_cctx_error_message(cctx)) > 0u);
         bad          = params;
-        bad.ht3_bits = 14u; /* DEFLATE rejects non-zero ht3_bits */
+        bad.ht3_bits = 25u; /* ht3_bits > 24 rejected */
         assert(bulatlz_cctx_prepare(cctx, &bad, 0u) == BULATLZ_ERR_INVALID_PARAM);
         assert(strlen(bulatlz_cctx_error_message(cctx)) > 0u);
         bad          = params;
@@ -299,7 +303,27 @@ int main(void) {
         assert(info.hash_bits == 11u);
         assert(info.pass1_prefetch == 2u);
         assert(info.hash_table_bytes == 131072u);
-        assert(info.ht3_bits == 0u && info.ht3_table_bytes == 0u);
+        assert(info.ht3_bits == 13u && info.ht3_table_bytes == 65536u);
+
+        /* Zero-initialized DEFLATE params resolve to N=3 (Pass 1 N=4, D=2, ht3=64 KiB); N=4/N=5 report ht3=0 */
+        {
+            bulatlz_params dzero;
+            memset(&dzero, 0, sizeof(dzero));
+            dzero.codec = BULATLZ_CODEC_DEFLATE;
+            assert(bulatlz_cctx_prepare(cctx, &dzero, src_size) == BULATLZ_OK);
+            assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
+            assert(info.pass1_prefetch == 2u && info.ht3_bits == 13u && info.ht3_table_bytes == 65536u);
+
+            dzero.min_match_len = 4u;
+            assert(bulatlz_cctx_prepare(cctx, &dzero, src_size) == BULATLZ_OK);
+            assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
+            assert(info.pass1_prefetch == 2u && info.ht3_bits == 0u && info.ht3_table_bytes == 0u);
+
+            dzero.min_match_len = 5u;
+            assert(bulatlz_cctx_prepare(cctx, &dzero, src_size) == BULATLZ_OK);
+            assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
+            assert(info.pass1_prefetch == 64u && info.ht3_bits == 0u && info.ht3_table_bytes == 0u);
+        }
 
         const size_t dst_cap = bulatlz_compress_bound(&params, src_size);
         assert(dst_cap > src_size);
@@ -319,6 +343,18 @@ int main(void) {
         assert(bulatlz_compress(cctx, &params, src, src_size, 0u, dst2, dst_cap, &out2, NULL) == BULATLZ_OK);
         assert(out1 == out2);
         assert(memcmp(dst1, dst2, out1) == 0);
+
+        /* Non-default DEFLATE ht3_bits=16 smoke check */
+        {
+            bulatlz_params dht16 = params;
+            size_t         dht_out = 0u;
+            dht16.ht3_bits         = 16u;
+            assert(bulatlz_compress(cctx, &dht16, src, src_size, overrun, dst2, dst_cap, &dht_out, NULL)
+                   == BULATLZ_OK);
+            assert(dht_out > 0u && dht_out < src_size);
+            assert(bulatlz_cctx_get_info(cctx, &info) == BULATLZ_OK);
+            assert(info.ht3_bits == 16u && info.ht3_table_bytes == 524288u);
+        }
 
         /* Reuse the same cctx with explicit X86_64_V3 and NULL stats; verify bit-identical output */
         bulatlz_params v3_params = params;

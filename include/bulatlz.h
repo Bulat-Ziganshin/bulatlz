@@ -121,13 +121,13 @@ typedef struct bulatlz_params {
     uint32_t dict_size;        /* Dictionary window in bytes; 0 = default (32768 DEFLATE, 1 MiB Zstd) */
     uint32_t hash_bits;        /* Log2 hash-table rows (1..29 for W=8, 1..28 for W=16, 1..27 for W=32); 0 = auto */
     uint32_t block_size;       /* Optimal parser / codec block size; 0 = default (131072) */
-    uint32_t min_match_len;    /* Minimum match length N (3, 4, or 5 for Zstd; 4 or 5 for DEFLATE); 0 = default (4 DEFLATE, 3 Zstd) */
+    uint32_t min_match_len;    /* Minimum match length N (3, 4, or 5); 0 = default (3) */
     uint32_t max_match_len;    /* Match-finder max length (N..UINT32_MAX, >= fast_match_len when pass >= 2); 0 = default (258 DEFLATE, 256 Zstd) */
     uint32_t chain_len;        /* Hash-table row width W (8, 16, or 32); 0 = default (8); table bytes = (1ULL << hash_bits) * W * 8 */
     uint32_t fast_match_len;   /* Pass 2 fast compare width M (32 or 64); 0 = default (32) */
     uint32_t parser_k;         /* Pass 3 inline matches per position K (2, 3, 4, or 5); 0 = auto (2 for Zstd W=8, 3 otherwise) */
     uint32_t content_checksum; /* Zstd only: 1 = emit 32-bit XXH64 frame checksum; 0 = disabled (default) */
-    uint32_t ht3_bits;         /* Zstd only (Pass 3, N=3): log2 3B short-match entries (1..24 -> 16 B..128 MiB); 0 = default (14 = 128 KiB) */
+    uint32_t ht3_bits;         /* Pass >= 3, N=3: log2 3B short-match entries (1..24 -> 16 B..128 MiB); 0 = default (14 = 128 KiB Zstd, 13 = 64 KiB DEFLATE) */
 } bulatlz_params;
 
 /* Resolved geometry and internal layout of a prepared compression context. */
@@ -135,10 +135,10 @@ typedef struct bulatlz_cctx_info {
     uint64_t hash_table_bytes; /* Resolved hash table size in bytes (hash_table_rows * chain_len * 8; skipped on 0-byte streams) */
     uint64_t hash_table_rows;  /* Number of hash table rows (1ULL << hash_bits) */
     uint32_t hash_bits;        /* Resolved hash table exponent */
-    uint32_t pass1_prefetch;   /* Effective Pass 1 prefetch distance (2 for N=4; 64 for W=8/16 or 32 for W=32 when N=3 or N=5) */
+    uint32_t pass1_prefetch;   /* Effective Pass 1 prefetch distance (2 for N=4 or DEFLATE N=3; 64 for W=8/16 or 32 for W=32 when N=5 or Zstd N=3) */
     uint32_t batch_cand_cap;   /* Internal per-batch candidate capacity */
-    uint32_t ht3_bits;         /* Resolved Zstd Pass 3 short-match table exponent (1..24 when active, 0 otherwise) */
-    uint64_t ht3_table_bytes;  /* Resolved Zstd Pass 3 short-match table size in bytes (8ULL << ht3_bits when active, 0 otherwise) */
+    uint32_t ht3_bits;         /* Resolved Pass 3 short-match table exponent (1..24 when active, 0 otherwise) */
+    uint64_t ht3_table_bytes;  /* Resolved Pass 3 short-match table size in bytes (8ULL << ht3_bits when active, 0 otherwise) */
 } bulatlz_cctx_info;
 
 /* Optional per-call telemetry filled by bulatlz_compress() / bulatlz_compress_chunk() when out_stats != NULL. */
@@ -181,7 +181,7 @@ BULATLZ_API int bulatlz_default_level(void);
  * Recommended: fills *params with the calibrated compression level preset for `codec`.
  *   - `level`: bulatlz_min_level()..bulatlz_max_level() (8..15), or 0 for bulatlz_default_level().
  *   - `src_size`: known 64-bit input size in bytes to downsize dict_size, hash_bits, and
- *     (for Zstd) ht3_bits for small inputs (0 yields minimal tables for an empty buffer),
+ *     ht3_bits for small inputs (0 yields minimal tables for an empty buffer),
  *     or BULATLZ_CONTENTSIZE_UNKNOWN for the full preset.
  * Zeroes *params on invalid codec or level.
  */

@@ -291,13 +291,8 @@ inline bool resolve_params(bulatlz::Codec        codec,
     }
 
     const uint32_t min_match = ov.has_min_match ? ov.min_match_len : base.min_match_len;
-    if (codec == BULATLZ_CODEC_ZSTD) {
-        if (min_match != 3u && min_match != 4u && min_match != 5u) {
-            err = "Zstd min_match_len (mml/n) must be 3, 4, or 5";
-            return false;
-        }
-    } else if (min_match != 4u && min_match != 5u) {
-        err = "DEFLATE min_match_len (mml/n) must be 4 or 5";
+    if (min_match != 3u && min_match != 4u && min_match != 5u) {
+        err = "min_match_len (mml/n) must be 3, 4, or 5";
         return false;
     }
 
@@ -390,33 +385,25 @@ inline bool resolve_params(bulatlz::Codec        codec,
     }
 
     uint32_t ht3_bits = 0u;
-    if (codec == BULATLZ_CODEC_DEFLATE) {
-        if (ov.ht3_kind != Ht3OverrideKind::none) {
-            err = "ht3 / ht3Log / ht3Bits are only supported for Zstd";
-            return false;
-        }
-        ht3_bits = 0u;
-    } else {
-        switch (ov.ht3_kind) {
-            case Ht3OverrideKind::bits:
-                if (ov.ht3_value < kMinHt3Bits || ov.ht3_value > kMaxHt3Bits) {
-                    err = "ht3Log / ht3Bits must be in " + std::to_string(kMinHt3Bits)
-                        + ".." + std::to_string(kMaxHt3Bits);
-                    return false;
-                }
-                ht3_bits = static_cast<uint32_t>(ov.ht3_value);
-                break;
+    switch (ov.ht3_kind) {
+        case Ht3OverrideKind::bits:
+            if (ov.ht3_value < kMinHt3Bits || ov.ht3_value > kMaxHt3Bits) {
+                err = "ht3Log / ht3Bits must be in " + std::to_string(kMinHt3Bits)
+                    + ".." + std::to_string(kMaxHt3Bits);
+                return false;
+            }
+            ht3_bits = static_cast<uint32_t>(ov.ht3_value);
+            break;
 
-            case Ht3OverrideKind::bytes:
-                if (!ht3_bytes_to_bits(ov.ht3_value, ht3_bits, err)) {
-                    return false;
-                }
-                break;
+        case Ht3OverrideKind::bytes:
+            if (!ht3_bytes_to_bits(ov.ht3_value, ht3_bits, err)) {
+                return false;
+            }
+            break;
 
-            case Ht3OverrideKind::none:
-                ht3_bits = base.ht3_bits;
-                break;
-        }
+        case Ht3OverrideKind::none:
+            ht3_bits = base.ht3_bits;
+            break;
     }
 
     if (codec == BULATLZ_CODEC_DEFLATE && ov.checksum == ChecksumMode::enabled) {
@@ -458,22 +445,31 @@ inline bool params_equal(const bulatlz::Params& a, const bulatlz::Params& b) noe
         && a.ht3_bits == b.ht3_bits;
 }
 
+inline bool uses_pass1_n4(const bulatlz::Params& p) noexcept {
+    return (p.min_match_len == 4u)
+        || (p.codec == BULATLZ_CODEC_DEFLATE && p.min_match_len == 3u);
+}
+
 /*
  * Maximum logical span (prefix + src_size) accepted by libbulatlz per call:
- *   - min_match_len == 4 (Pass 1 N=4): 2 GiB (0x80000000)
- *   - min_match_len == 3 or 5 (Pass 1 N=5): UINT32_MAX - 1 (0xFFFFFFFE)
+ *   - Pass 1 N=4 (min_match_len == 4, or DEFLATE min_match_len == 3): 2 GiB (0x80000000)
+ *   - Pass 1 N=5 (min_match_len == 5, or Zstd min_match_len == 3): UINT32_MAX - 1 (0xFFFFFFFE)
  */
 inline uint64_t max_input_size_for_params(const bulatlz::Params& p) noexcept {
-    if (p.min_match_len == 4u) {
+    if (uses_pass1_n4(p)) {
         return uint64_t{1} << 31;
     }
     return static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - 1u;
 }
 
 inline const char* input_size_limit_description(const bulatlz::Params& p) noexcept {
-    return (p.min_match_len == 4u)
-               ? "2 GiB one-shot limit for minMatch=4"
-               : "4 GiB one-shot limit";
+    if (p.min_match_len == 4u) {
+        return "2 GiB one-shot limit for minMatch=4";
+    }
+    if (p.codec == BULATLZ_CODEC_DEFLATE && p.min_match_len == 3u) {
+        return "2 GiB one-shot limit for DEFLATE minMatch=3";
+    }
+    return "4 GiB one-shot limit";
 }
 
 } // namespace cli

@@ -110,7 +110,7 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
         ws->last_error = "min_match_len must be 4 or 5";
         return BULATLZ_ERR_INVALID_PARAM;
     }
-    pass1_N = (N == 3u) ? 5u : N;
+    pass1_N = (N == 3u) ? spec->pass1_min_match_len_for_n3 : N;
 
     W = (raw->chain_len != 0u) ? raw->chain_len : spec->default_chain_len;
     if (W != 8u && W != 16u && W != 32u) {
@@ -190,7 +190,7 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
             return BULATLZ_ERR_INVALID_PARAM;
         }
     } else {
-        if (raw->ht3_bits > BULATLZ_OPT_ZSTD_HT3_MAX_BITS) {
+        if (raw->ht3_bits > BULATLZ_HT3_MAX_BITS) {
             ws->last_error = "ht3_bits must be in 0..24";
             return BULATLZ_ERR_INVALID_PARAM;
         }
@@ -217,8 +217,8 @@ static bulatlz_status pipeline_resolve_and_validate(bulatlz_mf_workspace*     ws
     out->hash_shift          = bulatlz_pass1_hash_shift(pass1_N, W, hash_bits);
     if (ht3_bits != 0u) {
         out->ht3_bits  = ht3_bits;
-        out->ht3_shift = bulatlz_opt_zstd_ht3_shift(ht3_bits);
-        out->ht3_bytes = bulatlz_opt_zstd_ht3_bytes(ht3_bits);
+        out->ht3_shift = bulatlz_ht3_shift(ht3_bits);
+        out->ht3_bytes = bulatlz_ht3_bytes(ht3_bits);
     }
     out->content_checksum    = (raw->content_checksum != 0u);
     return BULATLZ_OK;
@@ -541,7 +541,7 @@ static void pipeline_sync_ht3(bulatlz_mf_workspace*          ws,
                               uint32_t                       logical_end) {
     bulatlz_ht3_entry* const ht3             = (bulatlz_ht3_entry*)ws->ht3.ptr;
     const size_t             ht3_bytes       = (size_t)p->ht3_bytes;
-    const uint32_t           ht3_entries     = bulatlz_opt_zstd_ht3_entries(p->ht3_bits);
+    const uint32_t           ht3_entries     = bulatlz_ht3_entries(p->ht3_bits);
     const uint32_t           ht3_shift       = p->ht3_shift;
     const uint32_t           ht3_genuine_end = bulatlz_ht3_genuine_end(logical_end);
     const uint32_t           ht3_pfx_end     = (plan->src_offset < ht3_genuine_end)
@@ -558,7 +558,7 @@ static void pipeline_sync_ht3(bulatlz_mf_workspace*          ws,
             ws->ht3_zeroed_bytes = ht3_bytes;
         }
         if (ht3_pfx_end > plan->buf_logical_start) {
-            const uint64_t warmup_cap   = (uint64_t)ht3_entries * (uint64_t)BULATLZ_OPT_ZSTD_HT3_WARMUP_MULT;
+            const uint64_t warmup_cap   = (uint64_t)ht3_entries * (uint64_t)BULATLZ_HT3_WARMUP_MULT;
             uint32_t       warmup_start = plan->buf_logical_start;
             if ((uint64_t)(ht3_pfx_end - warmup_start) > warmup_cap) {
                 warmup_start = (uint32_t)((uint64_t)ht3_pfx_end - warmup_cap);

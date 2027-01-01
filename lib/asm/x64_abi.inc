@@ -126,11 +126,24 @@ endstruc
 %endif
 
 ; =============================================================================
+; Shared Pass 3 inline 3..4-byte short-match hash table (`ht3`)
+; =============================================================================
+
+%define HASH3_K32                    0x35A7BD00 ; (506832829 << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32)
+%define OPT_HT3_SHORT_MAX_LEN        4
+%define OPT_HT3_SHORT_LEN_PACK_SHL   26         ; (len * 8) << 26 == len << 29 (bits 29..31 of short_dist[])
+%define OPT_HT3_S3_PREFETCH_DIST     2
+
+; =============================================================================
 ; lib/asm/avx2/opt-parser-deflate.asm
 ;   bulatlz_asm_opt_parser_deflate_k2_avx2
 ;   bulatlz_asm_opt_parser_deflate_k3_avx2
 ;   bulatlz_asm_opt_parser_deflate_k4_avx2
 ;   bulatlz_asm_opt_parser_deflate_k5_avx2
+;   bulatlz_asm_opt_parser_deflate_s3_k2_avx2
+;   bulatlz_asm_opt_parser_deflate_s3_k3_avx2
+;   bulatlz_asm_opt_parser_deflate_s3_k4_avx2
+;   bulatlz_asm_opt_parser_deflate_s3_k5_avx2
 ; =============================================================================
 
 %define OPT_PARSER_MAX_LEN        32
@@ -149,22 +162,26 @@ endstruc
     %error "OptParserPrices_size mismatch with lib/asm/x64_abi.h (expected 2592)"
 %endif
 
-; Streaming context struct for AVX2 DEFLATE optimal parser (184 bytes).
+; Streaming context struct for AVX2 DEFLATE optimal parser (208 bytes).
 struc OptParserCtx
     .src:            resq 1   ; +0
-    .matches:        resq 1   ; +8  (cur at +0, pos at +OUT_STRIDE, len at +2*OUT_STRIDE)
+    .matches:        resq 1   ; +8   (cur at +0, pos at +OUT_STRIDE, len at +2*OUT_STRIDE)
     .prices:         resq 1   ; +16
-    .cost_base:      resq 1   ; +24 (in/out accumulated renormalized base cost)
-    .pos_start:      resd 1   ; +32 (inclusive start position)
-    .pos_end:        resd 1   ; +36 (exclusive end position)
-    .match_idx:      resd 1   ; +40 (in/out match index)
-    ._pad:           resd 1   ; +44
-    .dp:             resd 32  ; +48 (in/out Modulo-2 interleaved DP window, 128 B)
+    .cost_base:      resq 1   ; +24  (in/out accumulated renormalized base cost)
+    .pos_start:      resd 1   ; +32  (inclusive start position)
+    .pos_end:        resd 1   ; +36  (exclusive end position)
+    .match_idx:      resd 1   ; +40  (in/out match index)
+    .short_max_dist: resd 1   ; +44  (s3 only: max allowed short-match dist <= 0x1FFFFFFF)
+    .dp:             resd 32  ; +48  (in/out Modulo-2 interleaved DP window, 128 B)
     .best_len:       resq 1   ; +176 (out: best_len_raw[pos_end - pos_start])
+    .ht3:            resq 1   ; +184 (s3 only: (1 << (32 - ht3_shift))-entry 8B table {pos_p1, data4})
+    .short_dist:     resq 1   ; +192 (s3 only: out packed (short_len << 29) | dist)
+    .ht3_shift:      resd 1   ; +200 (s3 only: 32 - ht3_bits in [8..31])
+    ._pad:           resd 1   ; +204
 endstruc
 
-%if OptParserCtx_size != 184
-    %error "OptParserCtx_size mismatch with lib/asm/x64_abi.h (expected 184)"
+%if OptParserCtx_size != 208
+    %error "OptParserCtx_size mismatch with lib/asm/x64_abi.h (expected 208)"
 %endif
 
 ; =============================================================================
@@ -179,10 +196,6 @@ endstruc
 ;   bulatlz_asm_opt_parser_zstd_s3_k5_avx2
 ; =============================================================================
 
-%define HASH3_K32                    0x35A7BD00 ; (506832829 << 8): ZSTD_hash3 multiplier (byte 3 drops out mod 2^32)
-%define OPT_ZSTD_SHORT_MAX_LEN       4
-%define OPT_ZSTD_SHORT_LEN_PACK_SHL  26         ; (len * 8) << 26 == len << 29 (bits 29..31 of short_dist[])
-%define OPT_ZSTD_S3_PREFETCH_DIST    2
 %define OPT_ZSTD_MAX_LEN             34
 %define OPT_ZSTD_MAX_LL              128
 
