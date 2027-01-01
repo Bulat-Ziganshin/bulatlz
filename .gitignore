@@ -1,0 +1,40 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# CMake / editor generated files
+CMakeUserPresets.json
+compile_commands.json
+
+# Compiled artifacts (stray local builds outside build/)
+*.o
+*.obj
+*.d
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.pdb
+*.ilk
+*.exp
+*.gch
+*.pch
+
+# IDEs and editors
+.vs/
+.vscode/
+.idea/
+.cache/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini

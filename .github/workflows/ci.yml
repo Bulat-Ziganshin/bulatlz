@@ -1,0 +1,604 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Bulat Ziganshin
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-static
+            cc: gcc
+            cxx: g++
+            shared: "OFF"
+            asm: "ON"
+            build_type: RelWithDebInfo
+            sanitizers: false
+            test_install: true
+            extra_smoke: false
+          - name: gcc-shared
+            cc: gcc
+            cxx: g++
+            shared: "ON"
+            asm: "ON"
+            build_type: RelWithDebInfo
+            sanitizers: false
+            test_install: false
+            extra_smoke: false
+          - name: clang-static
+            cc: clang
+            cxx: clang++
+            shared: "OFF"
+            asm: "ON"
+            build_type: Release
+            sanitizers: false
+            test_install: false
+            extra_smoke: true
+          - name: clang-shared
+            cc: clang
+            cxx: clang++
+            shared: "ON"
+            asm: "ON"
+            build_type: RelWithDebInfo
+            sanitizers: false
+            test_install: true
+            extra_smoke: false
+          - name: clang-debug
+            cc: clang
+            cxx: clang++
+            shared: "OFF"
+            asm: "ON"
+            build_type: Debug
+            sanitizers: false
+            test_install: false
+            extra_smoke: false
+          - name: clang-no-asm
+            cc: clang
+            cxx: clang++
+            shared: "OFF"
+            asm: "OFF"
+            build_type: RelWithDebInfo
+            sanitizers: false
+            test_install: false
+            extra_smoke: false
+          - name: clang-asan-ubsan
+            cc: clang
+            cxx: clang++
+            shared: "OFF"
+            asm: "ON"
+            build_type: RelWithDebInfo
+            sanitizers: true
+            test_install: false
+            extra_smoke: false
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          pkgs="ninja-build nasm zlib1g-dev libzstd-dev"
+          if [ "${{ matrix.cc }}" = "clang" ]; then
+            pkgs="$pkgs clang llvm"
+          fi
+          if [ "${{ matrix.test_install }}" = "true" ]; then
+            pkgs="$pkgs pkg-config"
+          fi
+          sudo apt-get install -y --no-install-recommends $pkgs
+
+      - name: Configure
+        run: |
+          extra_args=()
+          if [ "${{ matrix.sanitizers }}" = "true" ]; then
+            san_flags="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+            extra_args+=(
+              "-DCMAKE_C_FLAGS=${san_flags}"
+              "-DCMAKE_CXX_FLAGS=${san_flags}"
+              "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+              "-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined"
+            )
+          fi
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} \
+            -DBULATLZ_ENABLE_ASM=${{ matrix.asm }} \
+            -DBULATLZ_REQUIRE_TEST_DECODERS=ON \
+            -DBULATLZ_REQUIRE_SYMBOL_AUDIT=ON \
+            "${extra_args[@]}"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: |
+          if [ "${{ matrix.sanitizers }}" = "true" ]; then
+            export ASAN_OPTIONS="detect_leaks=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1"
+            export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+          fi
+          ctest --test-dir build --output-on-failure --timeout 120
+
+      - name: Verify install, find_package (C++11/C11) & pkg-config
+        if: matrix.test_install
+        run: |
+          set -euo pipefail
+          prefix="${{ runner.temp }}/bulatlz-prefix"
+          consumer_build="${{ runner.temp }}/consumer-build"
+          cmake --install build --prefix "$prefix"
+          # Verify installed blz resolves shared libbulatlz via INSTALL_RPATH ($ORIGIN/../lib*) without LD_LIBRARY_PATH
+          "$prefix/bin/blz" -V
+          "$prefix/bin/blz" -qV
+          pc_path="$prefix/lib/pkgconfig:$prefix/lib64/pkgconfig:$prefix/lib/x86_64-linux-gnu/pkgconfig"
+          PKG_CONFIG_PATH="$pc_path" pkg-config --modversion --cflags --libs bulatlz
+          pc_cflags="$(PKG_CONFIG_PATH="$pc_path" pkg-config --cflags bulatlz)"
+          pc_libs="$(PKG_CONFIG_PATH="$pc_path" pkg-config --libs bulatlz)"
+          ${{ matrix.cc }} -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            tests/packaging/consumer.c $pc_cflags $pc_libs \
+            -o "${{ runner.temp }}/consumer_pc"
+          LD_LIBRARY_PATH="$prefix/lib:$prefix/lib64:$prefix/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" \
+            "${{ runner.temp }}/consumer_pc"
+          cmake -S tests/packaging/find_package -B "$consumer_build" -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_PREFIX_PATH="$prefix"
+          cmake --build "$consumer_build"
+          "$consumer_build/consumer_cxx"
+          "$consumer_build/consumer_c"
+
+      - name: Verify C-only embedding (add_subdirectory & standalone)
+        if: matrix.test_install
+        run: |
+          set -euo pipefail
+          embed_build="${{ runner.temp }}/embed-c-build"
+          conly_build="${{ runner.temp }}/conly-top-build"
+          cmake -S tests/packaging/add_subdirectory -B "$embed_build" -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} \
+            -DBULATLZ_ENABLE_ASM=${{ matrix.asm }}
+          cmake --build "$embed_build"
+          "$embed_build/bin/embed_c"
+
+          cmake -S . -B "$conly_build" -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} \
+            -DBULATLZ_ENABLE_ASM=${{ matrix.asm }} \
+            -DBULATLZ_BUILD_CLI=OFF \
+            -DBULATLZ_BUILD_RESEARCH=OFF \
+            -DBULATLZ_BUILD_TESTS=OFF \
+            -DBULATLZ_INSTALL=OFF
+          if grep -q '^CMAKE_CXX_COMPILER:' "$conly_build/CMakeCache.txt"; then
+            echo "ERROR: C++ compiler was unexpectedly enabled in C-only top-level build"
+            exit 1
+          fi
+          cmake --build "$conly_build"
+
+      - name: Verify no-decoder tests & C++11-only Makefiles build
+        if: matrix.extra_smoke
+        run: |
+          set -euo pipefail
+          nodec_build="${{ runner.temp }}/nodec-build"
+          nodec_log="${{ runner.temp }}/nodec-configure.log"
+          cmake -S . -B "$nodec_build" -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_ZLIB=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_zstd=ON \
+            -DBULATLZ_ENABLE_ASM=${{ matrix.asm }} \
+            -DBULATLZ_REQUIRE_TEST_DECODERS=OFF \
+            -DBULATLZ_REQUIRE_SYMBOL_AUDIT=ON | tee "$nodec_log"
+          grep -q 'zlib NOT found' "$nodec_log"
+          grep -q 'libzstd NOT found' "$nodec_log"
+          cmake --build "$nodec_build"
+          ctest --test-dir "$nodec_build" --output-on-failure --timeout 120
+
+          cpp11_build="${{ runner.temp }}/cpp11-make-build"
+          cpp11_prefix="${{ runner.temp }}/cpp11-make-prefix"
+          cmake -S . -B "$cpp11_build" -G "Unix Makefiles" \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBULATLZ_BUILD_RESEARCH=OFF \
+            -DBUILD_TESTING=OFF
+          grep -q '^BULATLZ_BUILD_TESTS:BOOL=OFF$' "$cpp11_build/CMakeCache.txt"
+          grep -q '^BULATLZ_BUILD_RESEARCH:BOOL=OFF$' "$cpp11_build/CMakeCache.txt"
+          grep -q -- '-std=c++11' "$cpp11_build/CMakeFiles/blz.dir/flags.make"
+          if grep -q -- '-std=c++17' "$cpp11_build/CMakeFiles/blz.dir/flags.make"; then
+            echo "ERROR: C++17 was unexpectedly enabled for blz-only build"
+            exit 1
+          fi
+          cmake --build "$cpp11_build" -j"$(nproc)"
+          test ! -e "$cpp11_build/lz"
+          test ! -e "$cpp11_build/CTestTestfile.cmake"
+          cmake --install "$cpp11_build" --prefix "$cpp11_prefix"
+          "$cpp11_prefix/bin/blz" -V
+          "$cpp11_prefix/bin/blz" -qV
+
+  windows-mingw:
+    name: Windows MinGW (${{ matrix.name }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: msys2 {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clang-static
+            cc: clang
+            cxx: clang++
+            shared: "OFF"
+            test_install: false
+            pkgs: >-
+              mingw-w64-ucrt-x86_64-clang
+              mingw-w64-ucrt-x86_64-llvm
+          - name: clang-shared
+            cc: clang
+            cxx: clang++
+            shared: "ON"
+            test_install: true
+            pkgs: >-
+              mingw-w64-ucrt-x86_64-clang
+              mingw-w64-ucrt-x86_64-llvm
+          - name: gcc-static
+            cc: gcc
+            cxx: g++
+            shared: "OFF"
+            test_install: false
+            pkgs: mingw-w64-ucrt-x86_64-gcc
+          - name: gcc-shared
+            cc: gcc
+            cxx: g++
+            shared: "ON"
+            test_install: true
+            pkgs: mingw-w64-ucrt-x86_64-gcc
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-zstd
+            ${{ matrix.pkgs }}
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} \
+            -DBULATLZ_REQUIRE_TEST_DECODERS=ON \
+            -DBULATLZ_REQUIRE_SYMBOL_AUDIT=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+      - name: Verify install, find_package (C++11/C11) & C-only add_subdirectory
+        if: matrix.test_install
+        run: |
+          set -euo pipefail
+          prefix_win="$(cygpath -m "${{ runner.temp }}/bulatlz-prefix")"
+          prefix_posix="$(cygpath -u "$prefix_win")"
+          consumer_build="$(cygpath -m "${{ runner.temp }}/consumer-build")"
+          embed_build="$(cygpath -m "${{ runner.temp }}/embed-c-build")"
+
+          cmake --install build --prefix "$prefix_win"
+          # Verify installed blz.exe resolves colocated libbulatlz.dll without adding $prefix/bin to PATH
+          "$prefix_posix/bin/blz.exe" -V
+          "$prefix_posix/bin/blz.exe" -qV
+
+          cmake -S tests/packaging/find_package -B "$consumer_build" -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_PREFIX_PATH="$prefix_win"
+          cmake --build "$consumer_build"
+          PATH="$prefix_posix/bin:$PATH" "$(cygpath -u "$consumer_build")/consumer_cxx.exe"
+          PATH="$prefix_posix/bin:$PATH" "$(cygpath -u "$consumer_build")/consumer_c.exe"
+
+          cmake -S tests/packaging/add_subdirectory -B "$embed_build" -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }}
+          cmake --build "$embed_build"
+          "$(cygpath -u "$embed_build")/bin/embed_c.exe"
+
+  windows-msvc:
+    name: Windows MSVC (${{ matrix.name }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: static
+            shared: "OFF"
+          - name: shared
+            shared: "ON"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup MSVC x64 developer environment
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio with VC x64 tools not found"
+          }
+          Write-Host "Found Visual Studio: $vsPath"
+
+          $before = @{}
+          $beforeName = @{}
+          foreach ($item in (Get-ChildItem Env:)) {
+            $k = $item.Name.ToUpperInvariant()
+            $before[$k] = $item.Value
+            $beforeName[$k] = $item.Name
+          }
+
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64 -no_logo" | Out-Null
+
+          foreach ($item in (Get-ChildItem Env:)) {
+            $key = $item.Name.ToUpperInvariant()
+            if ($key -eq 'PROMPT') { continue }
+            if ($before.ContainsKey($key) -and $before[$key] -eq $item.Value) { continue }
+            $name = $beforeName[$key] ?? $item.Name
+            if ($item.Value -match "[\r\n]") {
+              "$name<<__MSVC_ENV_EOF__" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              $item.Value | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "__MSVC_ENV_EOF__" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            } else {
+              "$name=$($item.Value)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Install NASM and configure tool paths
+        run: |
+          choco install nasm -y --no-progress
+          if (Test-Path "C:\Program Files\NASM") {
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: ${{ runner.os }}-msvc-vcpkg-zlib-zstd-v1
+
+      - name: Install test decoders (zlib, zstd) via vcpkg
+        run: |
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkgRoot -or -not (Test-Path "$vcpkgRoot\vcpkg.exe")) {
+            throw "vcpkg not found at VCPKG_INSTALLATION_ROOT='$vcpkgRoot'"
+          }
+          $binCache = Join-Path "${{ runner.temp }}" "vcpkg-bincache"
+          New-Item -ItemType Directory -Force -Path $binCache | Out-Null
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$binCache,readwrite"
+          & "$vcpkgRoot\vcpkg.exe" install zlib:x64-windows zstd:x64-windows --no-print-usage
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg install failed ($LASTEXITCODE)"
+          }
+          $vcpkgPrefix = Join-Path $vcpkgRoot "installed\x64-windows"
+          "VCPKG_TEST_PREFIX=$vcpkgPrefix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $vcpkgPrefix "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Inspect toolchain
+        run: |
+          nasm -v
+          ninja --version
+          Get-Command cl, llvm-nm, nm -ErrorAction SilentlyContinue | Format-Table Name, Source
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON `
+            -DCMAKE_PREFIX_PATH="$env:VCPKG_TEST_PREFIX" `
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} `
+            -DBULATLZ_REQUIRE_TEST_DECODERS=ON `
+            -DBULATLZ_REQUIRE_SYMBOL_AUDIT=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+      - name: Verify install, find_package (C++11/C11) & C-only add_subdirectory
+        run: |
+          $ErrorActionPreference = "Stop"
+          $prefix = Join-Path "${{ runner.temp }}" "bulatlz-prefix"
+          $consumerBuild = Join-Path "${{ runner.temp }}" "consumer-build"
+          $embedBuild = Join-Path "${{ runner.temp }}" "embed-c-build"
+
+          cmake --install build --prefix "$prefix"
+          if ($LASTEXITCODE -ne 0) { throw "cmake --install failed ($LASTEXITCODE)" }
+
+          # Verify installed blz.exe resolves colocated bulatlz.dll without adding $prefix/bin to PATH
+          & (Join-Path $prefix "bin\blz.exe") -V
+          if ($LASTEXITCODE -ne 0) { throw "blz -V failed ($LASTEXITCODE)" }
+          & (Join-Path $prefix "bin\blz.exe") -qV
+          if ($LASTEXITCODE -ne 0) { throw "blz -qV failed ($LASTEXITCODE)" }
+
+          $env:PATH = "$(Join-Path $prefix 'bin');$env:PATH"
+
+          cmake -S tests/packaging/find_package -B "$consumerBuild" -G Ninja `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON `
+            -DCMAKE_PREFIX_PATH="$prefix"
+          if ($LASTEXITCODE -ne 0) { throw "consumer configure failed ($LASTEXITCODE)" }
+          cmake --build "$consumerBuild"
+          if ($LASTEXITCODE -ne 0) { throw "consumer build failed ($LASTEXITCODE)" }
+          & (Join-Path $consumerBuild "consumer_cxx.exe")
+          if ($LASTEXITCODE -ne 0) { throw "consumer_cxx failed ($LASTEXITCODE)" }
+          & (Join-Path $consumerBuild "consumer_c.exe")
+          if ($LASTEXITCODE -ne 0) { throw "consumer_c failed ($LASTEXITCODE)" }
+
+          cmake -S tests/packaging/add_subdirectory -B "$embedBuild" -G Ninja `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON `
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }}
+          if ($LASTEXITCODE -ne 0) { throw "embed_c configure failed ($LASTEXITCODE)" }
+          cmake --build "$embedBuild"
+          if ($LASTEXITCODE -ne 0) { throw "embed_c build failed ($LASTEXITCODE)" }
+          & (Join-Path $embedBuild "bin\embed_c.exe")
+          if ($LASTEXITCODE -ne 0) { throw "embed_c failed ($LASTEXITCODE)" }
+
+  macos-x64:
+    name: macOS (x86_64-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          brew_prefix="$(brew --prefix)"
+          if [ -d "$brew_prefix/bin" ]; then
+            echo "$brew_prefix/bin" >> "$GITHUB_PATH"
+            export PATH="$brew_prefix/bin:$PATH"
+          fi
+          command -v ninja >/dev/null || brew install ninja
+          command -v pkg-config >/dev/null || brew install pkg-config
+          if ! nasm -v 2>/dev/null | grep -Eq 'NASM version ([3-9]\.|[1-9][0-9]+\.|2\.(1[4-9]|[2-9][0-9]))'; then
+            brew install nasm
+          fi
+          brew list zstd >/dev/null 2>&1 || brew install zstd
+          nasm -v
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBULATLZ_ENABLE_ASM=ON \
+            -DBULATLZ_REQUIRE_TEST_DECODERS=ON \
+            -DBULATLZ_REQUIRE_SYMBOL_AUDIT=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+      - name: Verify install, find_package (C++11/C11) & C-only add_subdirectory
+        run: |
+          set -euo pipefail
+          prefix="${{ runner.temp }}/bulatlz-prefix"
+          consumer_build="${{ runner.temp }}/consumer-build"
+          embed_build="${{ runner.temp }}/embed-c-build"
+          cmake --install build --prefix "$prefix"
+          "$prefix/bin/blz" -V
+          "$prefix/bin/blz" -qV
+          cmake -S tests/packaging/find_package -B "$consumer_build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_PREFIX_PATH="$prefix"
+          cmake --build "$consumer_build"
+          "$consumer_build/consumer_cxx"
+          "$consumer_build/consumer_c"
+
+          cmake -S tests/packaging/add_subdirectory -B "$embed_build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DBULATLZ_ENABLE_ASM=ON
+          cmake --build "$embed_build"
+          "$embed_build/bin/embed_c"
+
+      - name: Build, test & verify shared install (.dylib)
+        run: |
+          set -euo pipefail
+          cmake -B build-shared -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DBULATLZ_ENABLE_ASM=ON \
+            -DBULATLZ_REQUIRE_TEST_DECODERS=ON \
+            -DBULATLZ_REQUIRE_SYMBOL_AUDIT=ON
+          cmake --build build-shared
+          ctest --test-dir build-shared --output-on-failure --timeout 120
+
+          prefix_shared="${{ runner.temp }}/bulatlz-prefix-shared"
+          consumer_shared="${{ runner.temp }}/consumer-shared-build"
+          cmake --install build-shared --prefix "$prefix_shared"
+          # Verify installed blz resolves libbulatlz.dylib via INSTALL_RPATH (@loader_path/../lib) without DYLD_LIBRARY_PATH
+          "$prefix_shared/bin/blz" -V
+          "$prefix_shared/bin/blz" -qV
+
+          pc_path="$prefix_shared/lib/pkgconfig"
+          PKG_CONFIG_PATH="$pc_path" pkg-config --modversion --cflags --libs bulatlz
+          pc_cflags="$(PKG_CONFIG_PATH="$pc_path" pkg-config --cflags bulatlz)"
+          pc_libs="$(PKG_CONFIG_PATH="$pc_path" pkg-config --libs bulatlz)"
+          clang -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            tests/packaging/consumer.c $pc_cflags $pc_libs \
+            -o "${{ runner.temp }}/consumer_pc_shared"
+          DYLD_LIBRARY_PATH="$prefix_shared/lib:${DYLD_LIBRARY_PATH:-}" \
+            "${{ runner.temp }}/consumer_pc_shared"
+
+          cmake -S tests/packaging/find_package -B "$consumer_shared" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_PREFIX_PATH="$prefix_shared"
+          cmake --build "$consumer_shared"
+          "$consumer_shared/consumer_cxx"
+          "$consumer_shared/consumer_c"

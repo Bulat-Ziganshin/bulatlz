@@ -1,0 +1,215 @@
+; SPDX-License-Identifier: MIT
+; Copyright (c) 2026 Bulat Ziganshin
+
+; =============================================================================
+; lib/asm/x64_abi.inc - Shared x86-64 NASM ABI config and struct layouts
+;
+; ISA-independent (shared by SSE4 / AVX2 / AVX-512 kernels).
+; Must match lib/asm/x64_abi.h section-for-section, field-for-field, byte-for-byte.
+; Definitions are grouped by the ASM kernel file that consumes them.
+;
+; Assemble with `-Ilib/` so NASM resolves `%include` paths relative to `lib/`:
+;   nasm -f win64 -Ilib/ lib/asm/avx2/opt-mf-pass1.asm -o opt-mf-pass1.obj
+;   nasm -f win64 -Ilib/ lib/asm/avx2/opt-mf-pass2.asm -o opt-mf-pass2.obj
+; =============================================================================
+
+%ifndef ARCH_X86_64
+    %define ARCH_X86_64 1
+%endif
+%ifndef ARCH_X86_32
+    %define ARCH_X86_32 0
+%endif
+%ifndef STACK_ALIGNMENT
+    %define STACK_ALIGNMENT 16
+%endif
+%ifndef private_prefix
+    %define private_prefix bulatlz_asm
+%endif
+%ifidn __OUTPUT_FORMAT__, macho64
+    ; Mach-O C ABI prepends '_' to symbols; x86inc.asm enables HAVE_PRIVATE_EXTERN 1
+    ; automatically on NASM >= 2.14 so cglobal/const symbols emit as private_extern.
+    %ifndef PREFIX
+        %define PREFIX
+    %endif
+%endif
+%ifnidn __OUTPUT_FORMAT__, win64
+    %ifndef PIC
+        %define PIC 1
+    %endif
+%endif
+
+%include "3rd-party/x86inc.asm"
+
+; =============================================================================
+; lib/asm/avx2/opt-mf-pass1.asm & lib/asm/avx2/opt-mf-pass1-insert.asm
+;   Full Pass 1:
+;     N=5 (hbuf): bulatlz_asm_opt_mf_pass1_l5_w8_avx2, bulatlz_asm_opt_mf_pass1_l5_w16_avx2,
+;                 bulatlz_asm_opt_mf_pass1_l5_w32_avx2
+;     N=4 (D=2):  bulatlz_asm_opt_mf_pass1_l4_w8_avx2, bulatlz_asm_opt_mf_pass1_l4_w16_avx2,
+;                 bulatlz_asm_opt_mf_pass1_l4_w32_avx2
+;   Insert-only Pass 1 (prefix warmup; hbuf/cand/lut/cap/dictsize unused):
+;     N=5 (ring): bulatlz_asm_opt_mf_pass1_insert_l5_w8_avx2,
+;                 bulatlz_asm_opt_mf_pass1_insert_l5_w16_avx2,
+;                 bulatlz_asm_opt_mf_pass1_insert_l5_w32_avx2
+;     N=4 (D=2):  bulatlz_asm_opt_mf_pass1_insert_l4_w8_avx2,
+;                 bulatlz_asm_opt_mf_pass1_insert_l4_w16_avx2,
+;                 bulatlz_asm_opt_mf_pass1_insert_l4_w32_avx2
+; =============================================================================
+
+; Input overrun contract: Pass 1 lookahead qword loads (`cur + PASS1_PREFETCH_DIST + step`)
+; read up to 71 B past `end` (l5_w8/w16), 39 B (l5_w32), or 6 B (l4_*), staying well within
+; BULATLZ_RECOMMENDED_INPUT_OVERRUN (128 B) in lib/common/pipeline_utils.h.
+%define HASH5_K64 0xB97F4A7C15000000 ; low 40 bits of golden-ratio const << 24 (5-byte hash)
+%define HASH4_K32 0x9E3779B1         ; 32-bit Fibonacci prime multiplier (4-byte hash)
+%ifndef PASS1_PREFETCH_DIST
+    %define PASS1_PREFETCH_DIST 64   ; Pass 1 N=5 W=8/16 prefetch distance (positions)
+%endif
+%ifndef PASS1_W32_PREFETCH_DIST
+    %define PASS1_W32_PREFETCH_DIST 32 ; Pass 1 N=5 W=32 prefetch distance (8 KiB in flight = 32 x 256B)
+%endif
+%define CAND_CUR_OFF 16384           ; cand_cur[] = cand_match[] + 16384 bytes (also used by Pass 2)
+
+; Context struct for Pass 1 2D hash-table match finder (64 bytes).
+struc Pass1Ctx
+    .src:            resq 1   ; +0
+    .table:          resq 1   ; +8
+    .hbuf:           resq 1   ; +16 (unused by N=4 D=2 kernels)
+    .cand:           resq 1   ; +24 (cand_match at +0, cand_cur at +CAND_CUR_OFF)
+    .lut:            resq 1   ; +32 (4096 B: perm[256][8] bytes + cnt_bytes[256] qwords)
+    .cur:            resd 1   ; +40 (in/out current position)
+    .end:            resd 1   ; +44 (exclusive end position)
+    .cap:            resd 1   ; +48 (candidate capacity, >= unroll*W and < CAND_CUR_OFF/4)
+    .shift:          resd 1   ; +52 ((N==4 ? 32 : 64) - HB - log2(W); qword row offsets with *8 SIB scale)
+    .ncand:          resd 1   ; +56 (out: candidates emitted)
+    .dictsize:       resd 1   ; +60 (dictionary window; rejects pos == 0 and cur - pos >= dictsize)
+endstruc
+
+%if Pass1Ctx_size != 64
+    %error "Pass1Ctx_size mismatch with lib/asm/x64_abi.h (expected 64)"
+%endif
+
+; =============================================================================
+; lib/asm/avx2/opt-mf-table-age.asm
+;   bulatlz_asm_opt_mf_age_w8_avx2, bulatlz_asm_opt_mf_age_w16_avx2,
+;   bulatlz_asm_opt_mf_age_w32_avx2
+;   Direct 3-argument ABI: (uint8_t* table, uint64_t rows, uint32_t delta)
+;   No context struct; Pass 1/2/3 contexts allow wrapped/virtual `src` bases.
+; =============================================================================
+
+; =============================================================================
+; lib/asm/avx2/opt-mf-pass2.asm
+;   bulatlz_asm_opt_mf_pass2_m32_avx2, bulatlz_asm_opt_mf_pass2_m64_avx2
+; =============================================================================
+
+%ifndef PASS2_PREFETCH_DIST
+    %define PASS2_PREFETCH_DIST 64   ; Pass 2 prefetch distance (candidates)
+%endif
+%define OUT_STRIDE 16384             ; out_match[] = out_cur[] + 16384, out_len[] = +32768
+
+; Context struct for Pass 2 SoA candidate verifier & Pareto filter (48 bytes).
+; Zero overrun bytes past `end` are read provided every candidate satisfies
+; `curpos <= end - M`, `matchpos < curpos`, and prefetch sentinels satisfy `<= end - M`.
+struc Pass2Ctx
+    .src:            resq 1   ; +0
+    .cand:           resq 1   ; +8  (cand_match at +0, cand_cur at +CAND_CUR_OFF)
+    .out:            resq 1   ; +16 (out_cur at +0, out_match at +OUT_STRIDE, out_len at +2*OUT_STRIDE)
+    .ncand:          resd 1   ; +24 (number of candidates)
+    .end:            resd 1   ; +28 (logical end of src)
+    .max_match_len:  resd 1   ; +32 (>= M)
+    .min_match_len:  resd 1   ; +36 (>= 1)
+    .nout:           resd 1   ; +40 (out: Pareto-optimal matches emitted)
+    ._pad:           resd 1   ; +44
+endstruc
+
+%if Pass2Ctx_size != 48
+    %error "Pass2Ctx_size mismatch with lib/asm/x64_abi.h (expected 48)"
+%endif
+
+; =============================================================================
+; lib/asm/avx2/opt-parser-deflate.asm
+;   bulatlz_asm_opt_parser_deflate_k3_avx2
+;   bulatlz_asm_opt_parser_deflate_k4_avx2
+;   bulatlz_asm_opt_parser_deflate_k5_avx2
+; =============================================================================
+
+%define OPT_PARSER_MAX_LEN      32
+%define OPT_PARSER_RENORM_CHUNK 4096
+
+; Fixed price tables for DEFLATE optimal parser (1280 bytes).
+struc OptParserPrices
+    .dist_prices:    resw 64  ; +0    (128 B)
+    .lit_prices:     resd 256 ; +128  (1024 B)
+    .len_packed:     resd 32  ; +1152 (128 B: e0 +0, o0 +32, e1 +64, o1 +96)
+endstruc
+
+%if OptParserPrices_size != 1280
+    %error "OptParserPrices_size mismatch with lib/asm/x64_abi.h (expected 1280)"
+%endif
+
+; Streaming context struct for AVX2 DEFLATE optimal parser (200 bytes).
+struc OptParserCtx
+    .src:            resq 1   ; +0
+    .match_cur:      resq 1   ; +8
+    .match_pos:      resq 1   ; +16
+    .match_len:      resq 1   ; +24
+    .prices:         resq 1   ; +32
+    .cost_base:      resq 1   ; +40 (in/out accumulated renormalized base cost)
+    .pos_start:      resd 1   ; +48 (inclusive start position)
+    .pos_end:        resd 1   ; +52 (exclusive end position)
+    .match_idx:      resd 1   ; +56 (in/out match index)
+    ._pad:           resd 1   ; +60
+    .dp:             resd 32  ; +64 (in/out Modulo-2 interleaved DP window, 128 B)
+    .best_len:       resq 1   ; +192 (out: best_len_raw[pos_end - pos_start])
+endstruc
+
+%if OptParserCtx_size != 200
+    %error "OptParserCtx_size mismatch with lib/asm/x64_abi.h (expected 200)"
+%endif
+
+; =============================================================================
+; lib/asm/avx2/opt-parser-zstd.asm
+;   bulatlz_asm_opt_parser_zstd_k3_avx2
+;   bulatlz_asm_opt_parser_zstd_k4_avx2
+;   bulatlz_asm_opt_parser_zstd_k5_avx2
+; =============================================================================
+
+%define OPT_ZSTD_MAX_LEN        34
+%define OPT_ZSTD_MAX_LL         128
+
+; Fixed 4-alphabet RFC 8878 price tables for Zstd optimal parser (2336 bytes).
+struc OptParserZstdPrices
+    .of_prices_lz:   resw 64   ; +0    (128 B: indexed by lzcnt64(dist + 3))
+    .lit_prices:     resd 256  ; +128  (1024 B: lit_price << 5)
+    .ml_packed:      resd 32   ; +1152 (128 B: Modulo-2 (ml_price << 5) | (len - 3), len 3..34)
+    .ll_prices:      resd 129  ; +1280 (516 B: ll_price(k) << 5, k = 0..128)
+    .diff_ll:        resd 129  ; +1796 (516 B: signed ll_prices[k+1] - ll_prices[k], [128] = 0)
+    ._pad:           resd 6    ; +2312 (24 B: pad to 32-byte multiple)
+endstruc
+
+%if OptParserZstdPrices_size != 2336
+    %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 2336)"
+%endif
+
+; Streaming context struct for 2-state AVX2 Zstd optimal parser (216 bytes).
+struc OptParserZstdCtx
+    .src:            resq 1    ; +0
+    .match_cur:      resq 1    ; +8
+    .match_pos:      resq 1    ; +16
+    .match_len:      resq 1    ; +24
+    .prices:         resq 1    ; +32
+    .cost_base:      resq 1    ; +40  (in/out accumulated renormalized base cost)
+    .pos_start:      resd 1    ; +48  (inclusive start position)
+    .pos_end:        resd 1    ; +52  (exclusive end position)
+    .match_idx:      resd 1    ; +56  (in/out match index)
+    .dp_M_cur:       resd 1    ; +60  (in/out dp_M[pos])
+    .dp_M_p1:        resd 1    ; +64  (in/out dp_M[pos + 1])
+    .dp_L:           resd 1    ; +68  (in/out dp_L[pos], incl. ll_prices[litlen])
+    .litlen:         resd 1    ; +72  (in/out literal run length in [0..128])
+    ._pad:           resd 1    ; +76
+    .dp:             resd 32   ; +80  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
+    .best_flags:     resq 1    ; +208 (out: best_flags[pos_end - pos_start])
+endstruc
+
+%if OptParserZstdCtx_size != 216
+    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 216)"
+%endif
