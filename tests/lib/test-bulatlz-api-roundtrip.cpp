@@ -609,7 +609,7 @@ void test_cctx_reuse_and_error_recovery() {
         assert(dout_sz == dref_sz && std::memcmp(dout.data(), dref.data(), dref_sz) == 0);
     }
 
-    // 4. Dynamic pipe->ht3 lifecycle: grow/shrink/incremental zeroing, 10->empty(18) no-overflow, N=3<->N=5 & DEFLATE switches, ht3_bits=24
+    // 4. Dynamic ht3 lifecycle: grow/shrink/incremental zeroing, 10->empty(18) no-overflow, N=3<->N=5 & DEFLATE switches, ht3_bits=24
     {
         const std::vector<uint8_t> payload = make_text_like(65536u, 8181u);
         bulatlz::Params            base    = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
@@ -696,6 +696,12 @@ void test_cctx_reuse_and_error_recovery() {
 
         bulatlz::Params dfp = bulatlz::default_params(BULATLZ_CODEC_DEFLATE);
         dfp.hash_bits       = 10u;
+        assert(c.compress(dfp, padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
+        assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 0u && inf.ht3_table_bytes == 0u);
+        assert_eq(make_zp(18u), ref18);
+
+        // Partial ht3 zeroing (prepare 14) -> DEFLATE on shared workspace -> Zstd 18 must zero tail [128 KiB..2 MiB)
+        assert(c.prepare(make_zp(14u), payload.size()) == BULATLZ_OK);
         assert(c.compress(dfp, padded.data(), payload.size(), ov, out.data(), out.size(), sz) == BULATLZ_OK);
         assert(c.get_info(inf) == BULATLZ_OK && inf.ht3_bits == 0u && inf.ht3_table_bytes == 0u);
         assert_eq(make_zp(18u), ref18);

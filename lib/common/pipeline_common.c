@@ -32,11 +32,13 @@ void bulatlz_mf_workspace_destroy(bulatlz_mf_workspace* ws) {
         return;
     }
     bulatlz_match_buf_destroy(&ws->blk_matches);
+    free(ws->short_dist);
     free(ws->best_dp_bytes);
     bulatlz_aligned_buf_destroy(&ws->lut);
     bulatlz_aligned_buf_destroy(&ws->matches);
     bulatlz_aligned_buf_destroy(&ws->candidates);
     bulatlz_aligned_buf_destroy(&ws->prefetch_indexes);
+    bulatlz_aligned_buf_destroy(&ws->ht3);
     bulatlz_aligned_buf_destroy(&ws->hashtable);
     memset(ws, 0, sizeof(*ws));
 }
@@ -350,6 +352,50 @@ static bulatlz_status pipeline_prepare_hashtable(bulatlz_mf_workspace*          
     return BULATLZ_OK;
 }
 
+static bulatlz_status pipeline_prepare_ht3(bulatlz_mf_workspace*          ws,
+                                           const bulatlz_resolved_params* p,
+                                           uint32_t                       max_blk_len) {
+    const size_t ht3_bytes   = (size_t)p->ht3_bytes;
+    bool         reallocated = false;
+
+    if (!bulatlz_aligned_buf_ensure_capacity(&ws->ht3,
+                                             ht3_bytes,
+                                             BULATLZ_PAGE_ALIGN,
+                                             true,
+                                             &reallocated)) {
+        ws->ht3_dirty        = false;
+        ws->ht3_zeroed_bytes = 0u;
+        if (ws->ht3.ptr == NULL) {
+            ws->has_info = false;
+            memset(&ws->last_info, 0, sizeof(ws->last_info));
+        }
+        bulatlz_mf_workspace_reset_stream(ws);
+        ws->last_error = "heap allocation failed";
+        return BULATLZ_ERR_NOMEM;
+    }
+    if (reallocated) {
+        ws->ht3_dirty        = false;
+        ws->ht3_zeroed_bytes = ht3_bytes;
+    } else if (ws->ht3_dirty) {
+        bulatlz_ws_zero_ht3(ws, ht3_bytes);
+    } else if (ht3_bytes > ws->ht3_zeroed_bytes) {
+        memset(bulatlz_aligned_buf_u8(&ws->ht3) + ws->ht3_zeroed_bytes,
+               0,
+               ht3_bytes - ws->ht3_zeroed_bytes);
+        ws->ht3_zeroed_bytes = ht3_bytes;
+    }
+    if ((size_t)max_blk_len > ws->short_dist_cap) {
+        uint32_t* sd = (uint32_t*)realloc(ws->short_dist, (size_t)max_blk_len * sizeof(uint32_t));
+        if (sd == NULL) {
+            ws->last_error = "heap allocation failed";
+            return BULATLZ_ERR_NOMEM;
+        }
+        ws->short_dist     = sd;
+        ws->short_dist_cap = (size_t)max_blk_len;
+    }
+    return BULATLZ_OK;
+}
+
 static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          ws,
                                                  const bulatlz_resolved_params* p,
                                                  size_t                         max_src_size,
@@ -423,6 +469,13 @@ static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          
         }
     }
 
+    if (p->ht3_bytes > 0u && max_blk_len > 0u) {
+        st = pipeline_prepare_ht3(ws, p, max_blk_len);
+        if (st != BULATLZ_OK) {
+            return st;
+        }
+    }
+
     if (p->pass >= 4u) {
         const size_t est_matches = (size_t)max_blk_len * 2u;
         if (ws->blk_matches.cap < est_matches) {
@@ -464,6 +517,90 @@ static void pipeline_init_stream(bulatlz_mf_workspace*          ws,
 }
 
 #ifdef BULATLZ_HAS_ASM
+
+static void ht3_warmup_range(bulatlz_ht3_entry* ht3,
+                             uint32_t           ht3_shift,
+                             const uint8_t*     real_buf,
+                             uint32_t           buf_logical_start,
+                             uint32_t           start_pos,
+                             uint32_t           end_pos) {
+    uint32_t pos;
+    for (pos = start_pos; pos < end_pos; ++pos) {
+        uint32_t cur4;
+        uint32_t h;
+        memcpy(&cur4, real_buf + (pos - buf_logical_start), sizeof(cur4));
+        h             = (uint32_t)(cur4 * BULATLZ_HASH3_K32) >> ht3_shift;
+        ht3[h].pos_p1 = pos + 1u;
+        ht3[h].data4  = cur4;
+    }
+}
+
+static void pipeline_sync_ht3(bulatlz_mf_workspace*          ws,
+                              const bulatlz_resolved_params* p,
+                              const bulatlz_chunk_plan*      plan,
+                              uint32_t                       logical_end) {
+    bulatlz_ht3_entry* const ht3             = (bulatlz_ht3_entry*)ws->ht3.ptr;
+    const size_t             ht3_bytes       = (size_t)p->ht3_bytes;
+    const uint32_t           ht3_entries     = bulatlz_opt_zstd_ht3_entries(p->ht3_bits);
+    const uint32_t           ht3_shift       = p->ht3_shift;
+    const uint32_t           ht3_genuine_end = bulatlz_ht3_genuine_end(logical_end);
+    const uint32_t           ht3_pfx_end     = (plan->src_offset < ht3_genuine_end)
+                                                   ? plan->src_offset
+                                                   : ht3_genuine_end;
+
+    if (plan->table_action == BULATLZ_TABLE_RESET) {
+        if (ws->ht3_dirty) {
+            bulatlz_ws_zero_ht3(ws, ht3_bytes);
+        } else if (ht3_bytes > ws->ht3_zeroed_bytes) {
+            memset(bulatlz_aligned_buf_u8(&ws->ht3) + ws->ht3_zeroed_bytes,
+                   0,
+                   ht3_bytes - ws->ht3_zeroed_bytes);
+            ws->ht3_zeroed_bytes = ht3_bytes;
+        }
+        if (ht3_pfx_end > plan->buf_logical_start) {
+            const uint64_t warmup_cap   = (uint64_t)ht3_entries * (uint64_t)BULATLZ_OPT_ZSTD_HT3_WARMUP_MULT;
+            uint32_t       warmup_start = plan->buf_logical_start;
+            if ((uint64_t)(ht3_pfx_end - warmup_start) > warmup_cap) {
+                warmup_start = (uint32_t)((uint64_t)ht3_pfx_end - warmup_cap);
+            }
+            ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, warmup_start, ht3_pfx_end);
+            bulatlz_ws_mark_ht3_dirty(ws);
+        }
+        ws->stream.ht3_prev_hashed_end = ht3_pfx_end;
+    } else if (plan->table_action == BULATLZ_TABLE_SHIFT) {
+        const uint32_t ins_start = (ws->stream.ht3_prev_hashed_end > plan->buf_logical_start)
+                                       ? ws->stream.ht3_prev_hashed_end
+                                       : plan->buf_logical_start;
+        if (ins_start < ht3_pfx_end) {
+            ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
+            bulatlz_ws_mark_ht3_dirty(ws);
+            ws->stream.ht3_prev_hashed_end = ht3_pfx_end;
+        }
+    } else {
+        /* BULATLZ_TABLE_AGE */
+        const uint32_t delta       = plan->age_delta;
+        const uint32_t aged_hashed = (ws->stream.ht3_prev_hashed_end > delta)
+                                         ? (ws->stream.ht3_prev_hashed_end - delta)
+                                         : 0u;
+        const uint32_t ins_start   = (aged_hashed > plan->buf_logical_start)
+                                         ? aged_hashed
+                                         : plan->buf_logical_start;
+        if (ws->ht3_dirty && delta > 0u) {
+            uint32_t i;
+            for (i = 0u; i < ht3_entries; ++i) {
+                const uint32_t v = ht3[i].pos_p1;
+                ht3[i].pos_p1    = (v > delta) ? (v - delta) : 0u;
+            }
+        }
+        if (ins_start < ht3_pfx_end) {
+            ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
+            bulatlz_ws_mark_ht3_dirty(ws);
+            ws->stream.ht3_prev_hashed_end = ht3_pfx_end;
+        } else {
+            ws->stream.ht3_prev_hashed_end = aged_hashed;
+        }
+    }
+}
 
 static void pipeline_advance_stream(bulatlz_stream_state* s,
                                     size_t                prefix_size,
@@ -737,6 +874,9 @@ bulatlz_status bulatlz_pipeline_compress_chunk(bulatlz_mf_workspace*    ws,
             blk.dst            = dst;
             blk.dst_cap        = dst_cap;
 
+            if (p.ht3_bytes > 0u) {
+                pipeline_sync_ht3(ws, &p, &plan, runner.logical_end);
+            }
             ops->init_parser(ws, pipe, &p, &plan, &runner);
 
             /* Edge case: block_size == 1 without prefix ends block 0 at pos 1 before Pass 1 starts at pos 1. */

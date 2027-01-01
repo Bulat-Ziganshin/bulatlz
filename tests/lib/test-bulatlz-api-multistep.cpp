@@ -11,7 +11,7 @@
 //   - test_forced_aging_and_prefix_shifts: mid-stream shrunk prefix (AVX2 aging W=8/16/32 & Zstd ht3_bits {1,14,18} incl. 3/4B-only
 //                                          data4 preservation), zero prefix, restored larger prefix, and post-aging match retention proof
 //   - test_oneshot_external_prefix       : begin(DEFAULT) + 1x chunk(prefix, src, FINISH) across all valid (N, W) & ht3_bits {1,18},
-//                                          overlong trimming, 8*ht3_entries warmup cap & >32 prefetch ring, boundary sizes (ZSTD_DCtx_refPrefix / inflateSetDictionary)
+//                                          overlong trimming, 8*ht3_entries warmup cap & short prefix warmup, boundary sizes (ZSTD_DCtx_refPrefix / inflateSetDictionary)
 //   - test_external_mt_assembly          : parallel std::thread workers assembling single Zstd frame
 //                                          (RAW_BLOCKS + zstd_write_frame_header + Xxh64, checksum 0/1,
 //                                          known/UNKNOWN size, ratio > independent frames, cross-codec
@@ -639,7 +639,7 @@ void test_oneshot_external_prefix() {
         }
     }
 
-    // 3. Zstd N=3 BULATLZ_TABLE_RESET warmup cap (8 * ht3_entries) and 32-entry prefetch ring boundary
+    // 3. Zstd N=3 BULATLZ_TABLE_RESET warmup cap (8 * ht3_entries) and short prefix warmup
     {
         // Single 4-byte pattern "ABCD" in prefix, surrounded by 0x80 (absent from src -> zero accidental matches
         // and zero Pass 1 N=5 matches). With ht3_bits = 5 (32 entries), warmup cap = 8 * 32 = 256 trailing positions.
@@ -678,9 +678,9 @@ void test_oneshot_external_prefix() {
 
         // Early prefix offset 8 (outside trailing 8 * 32 = 256 warmup cap) -> skipped on RESET
         run_cap_probe(512u, 8u, false);
-        // Trailing prefix offset 512 - 4 = 508 (inside 256-pos warmup cap, via >32 prefetch ring) -> hit!
+        // Trailing prefix offset 512 - 4 = 508 (inside 256-pos warmup cap) -> hit!
         run_cap_probe(512u, 508u, true);
-        // Exact prefetch-ring threshold: 32 (non-ring scalar warmup) vs 33 (first size entering 32-entry ring)
+        // Short prefix sizes (32 and 33 bytes) -> hit!
         run_cap_probe(32u, 28u, true);
         run_cap_probe(33u, 29u, true);
     }

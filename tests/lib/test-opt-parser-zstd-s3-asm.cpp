@@ -6,10 +6,10 @@
 // Layout: bit-exact C++17 mirror + independent 64-bit 2-state DP reference, followed by:
 //   - test_empty_and_sizes               : empty calls (NULL ht3/short_dist), odd/even n, ht3_bits 1..24 (16 B..128 MiB), pure k2..k5 invariance
 //   - test_short_match_lengths_and_hash3 : exact LCP 0..4, 5..16 clamp to 4, packed short_dist[], 3-byte hash collisions (incl. ht3_bits=1)
-//   - test_short_max_dist_boundaries     : short_max_dist {0, 1, 8, 65535, 0x1FFFFFFF}, mp1=0/1, virtual-src 512 MiB-1 accept / 512 MiB reject
+//   - test_short_max_dist_boundaries     : short_max_dist {0, 1, 8, 65535, 0x1FFFFFFF}, mp1=0/1, virtual-src 512 MiB-1/512 MiB, pipeline_common ht3 & bulatlz_ht3_step_tail_c
 //   - test_pass2_competition_and_slow    : short vs 0/1/2/3/4/6 Pass 2 matches (.slow), non-monotonic of_prices, ht3_bits=10
 //   - test_streaming_and_virtual_base    : 4096-pos renorm streaming (ht3_bits=1/10/14), OUT_STRIDE limits (K=2..5), persistent ht3, 2/4 GiB wrap & UINT32_MAX-1
-//   - test_guard_pages                   : hardware guard pages before buf[0] (incl. unmapped match_pos), at pos_end + 5, and flush after 16 B ht3 (ht3_bits=1)
+//   - test_guard_pages                   : hardware guard pages before buf[0] (incl. unmapped match_pos), at pos_end + 5, 16 B ht3 (ht3_bits=1), and bulatlz_ht3_step_tail_c exact end
 //   - test_random_fuzz                   : randomized differential fuzzing across s3_k2..k5 & ht3_bits {1..18} (incl. chunked splits) vs exact & u64
 //   - test_e2e_pass1_pass2_s3_roundtrip  : Pass 1 (N=5) + Pass 2 + s3_k2..k5 Pass 3 (ht3_bits=1/14/16) + traceback + adaptive Pass 4 + libzstd
 //   - run_bench()                        : A/B benchmark k2..k5 vs s3_k2..k5 & Pass 3 cost delta (--bench [file])
@@ -763,6 +763,61 @@ static void test_short_max_dist_boundaries() {
             ++g_pass;
         }
     }
+
+    // Shared pipeline_common ht3 helpers & bulatlz_ht3_step_tail_c direct edge coverage
+    {
+        assert(bulatlz_ht3_genuine_end(0u) == 0u && bulatlz_ht3_genuine_end(3u) == 0u
+               && bulatlz_ht3_genuine_end(4u) == 1u && bulatlz_ht3_genuine_end(100u) == 97u);
+        assert(bulatlz_ht3_safe_asm_end(0u) == 0u && bulatlz_ht3_safe_asm_end(5u) == 0u
+               && bulatlz_ht3_safe_asm_end(6u) == 1u && bulatlz_ht3_safe_asm_end(100u) == 95u);
+        assert(bulatlz_ht3_short_max_dist(0u) == 0u && bulatlz_ht3_short_max_dist(1u) == 0u
+               && bulatlz_ht3_short_max_dist(2u) == 1u && bulatlz_ht3_short_max_dist(65536u) == 65535u
+               && bulatlz_ht3_short_max_dist(1u << 29) == BULATLZ_OPT_ZSTD_SHORT_MAX_DIST
+               && bulatlz_ht3_short_max_dist(1u << 30) == BULATLZ_OPT_ZSTD_SHORT_MAX_DIST);
+
+        const uint32_t shift1 = bulatlz_opt_zstd_ht3_shift(1u);
+        const uint8_t  buf[12] = {'A', 'B', 'C', 0x00u, 'A', 'B', 'C', 'Z', 'X', 'Y', 'Z', '!'};
+        uint32_t       d = 99u, l = 99u;
+
+        // avail < 3: no lookup/insert, zeroes out_dist/out_len
+        std::vector<bulatlz_ht3_entry> ht(2u, make_ht3_entry(1u, 0x00434241u));
+        for (uint32_t pos = 10u; pos <= 12u; ++pos) {
+            const uint32_t sd = bulatlz_ht3_step_tail_c(ht.data(), shift1, 65535u, buf, 0u, 12u, pos, &d, &l);
+            assert(sd == 0u && d == 0u && l == 0u);
+        }
+        assert(ht[0].pos_p1 == 1u && ht[1].pos_p1 == 1u);
+
+        // avail == 3: lookup-only (does not overwrite slot), clamps to 3B even when old.data4 high byte == 0
+        const uint32_t h_abc = hash3_bytes('A', 'B', 'C', shift1);
+        ht.assign(2u, bulatlz_ht3_entry{0u, 0u});
+        ht[h_abc] = make_ht3_entry(101u, 0x00434241u); // logical pos 100, bytes "ABC\0"
+        const uint32_t sd3 = bulatlz_ht3_step_tail_c(ht.data(), shift1, 10u, buf, 100u, 107u, 104u, &d, &l);
+        assert(sd3 == pack_short_dist(3u, 4u) && d == 4u && l == 3u);
+        assert(ht[h_abc].pos_p1 == 101u && ht[h_abc].data4 == 0x00434241u); // untouched
+
+        // avail == 4: inserts {pos+1, cur4}, exact 3B match, short_max_dist reject, and collision slen < 3
+        uint32_t cur4_at4 = 0u;
+        std::memcpy(&cur4_at4, buf + 4u, 4u);
+        const uint32_t sd4 = bulatlz_ht3_step_tail_c(ht.data(), shift1, 4u, buf, 100u, 108u, 104u, &d, &l);
+        assert(sd4 == pack_short_dist(3u, 4u) && d == 4u && l == 3u);
+        assert(ht[h_abc].pos_p1 == 105u && ht[h_abc].data4 == cur4_at4);
+
+        // short_max_dist == 3 rejects dist == 4 (still inserts cur4)
+        ht[h_abc] = make_ht3_entry(101u, cur4_at4);
+        assert(bulatlz_ht3_step_tail_c(ht.data(), shift1, 3u, buf, 100u, 108u, 104u, &d, &l) == 0u
+               && d == 0u && l == 0u && ht[h_abc].pos_p1 == 105u);
+
+        // 4B exact match at avail == 4
+        ht[h_abc] = make_ht3_entry(101u, cur4_at4);
+        assert(bulatlz_ht3_step_tail_c(ht.data(), shift1, 4u, buf, 100u, 108u, 104u, &d, &l) == pack_short_dist(4u, 4u)
+               && d == 4u && l == 4u);
+
+        // Hash collision with slen == 2 (< 3): returns packed (2 << 29) | dist, but out_dist/out_len stay 0
+        ht[h_abc] = make_ht3_entry(101u, cur4_at4 ^ 0x00FF0000u); // byte 2 differs -> slen == 2
+        assert(bulatlz_ht3_step_tail_c(ht.data(), shift1, 4u, buf, 100u, 108u, 104u, &d, &l) == pack_short_dist(2u, 4u)
+               && d == 0u && l == 0u);
+        ++g_pass;
+    }
 }
 
 // Test 4: Competition between short matches and 0/1/2/3/4/6 Pass 2 matches (.slow) + non-monotonic of_prices
@@ -964,6 +1019,29 @@ static void test_guard_pages() {
         bulatlz_opt_parser_zstd_ctx ctx = make_s3_ctx(head, smb_empty.ptr(), prices, 0u, 128u, 65535u, fl.data(), ht3_tail, sd.data(), 1u);
         (void)call_kernel_checked(ke.fn, &ctx);
         assert(ht3_tail[0].pos_p1 != 0u && ht3_tail[1].pos_p1 != 0u);
+        ++g_pass;
+    }
+
+    // 6e. bulatlz_ht3_step_tail_c flush against trailing NOACCESS guard page (avail = 4, 3, 2, 1, 0)
+    {
+        uint8_t* const tail4 = sand.tail_aligned(4u);
+        tail4[0] = 'A'; tail4[1] = 'B'; tail4[2] = 'C'; tail4[3] = 'D';
+        const uint32_t shift1 = bulatlz_opt_zstd_ht3_shift(1u);
+        const uint32_t h_abc  = hash3_bytes('A', 'B', 'C', shift1);
+        const uint32_t h_bcd  = hash3_bytes('B', 'C', 'D', shift1);
+        ht3_tail[0] = make_ht3_entry(0u, 0u);
+        ht3_tail[1] = make_ht3_entry(0u, 0u);
+        ht3_tail[h_abc] = make_ht3_entry(91u, 0x44434241u); // "ABCD" at pos 90
+        uint32_t d = 0u, l = 0u;
+        assert(bulatlz_ht3_step_tail_c(ht3_tail, shift1, 65535u, tail4, 100u, 104u, 100u, &d, &l)
+               == pack_short_dist(4u, 10u) && d == 10u && l == 4u);
+        ht3_tail[h_bcd] = make_ht3_entry(92u, 0x00444342u); // "BCD\0" at pos 91
+        assert(bulatlz_ht3_step_tail_c(ht3_tail, shift1, 65535u, tail4, 100u, 104u, 101u, &d, &l)
+               == pack_short_dist(3u, 10u) && d == 10u && l == 3u);
+        for (uint32_t pos = 102u; pos <= 104u; ++pos) {
+            assert(bulatlz_ht3_step_tail_c(ht3_tail, shift1, 65535u, tail4, 100u, 104u, pos, &d, &l) == 0u
+                   && d == 0u && l == 0u);
+        }
         ++g_pass;
     }
 }

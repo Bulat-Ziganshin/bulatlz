@@ -137,8 +137,7 @@ INIT_YMM avx2
     mov     dword [r14 + r0*4], r3d                 ; store short_dist[cur_pos - pos_start]
 
 %if (%2) != 0
-    mov     r3d, dword [r11 + r0 + OPT_ZSTD_S3_PREFETCH_DIST] ; src[cur_pos + 2 .. cur_pos + 5]
-    imul    r3d, r3d, HASH3_K32                     ; ZSTD_hash3 (byte 3 drops out mod 2^32)
+    imul    r3d, dword [r11 + r0 + OPT_ZSTD_S3_PREFETCH_DIST], HASH3_K32 ; ZSTD_hash3 (byte 3 drops out mod 2^32)
     mov     r4d, dword [rsp + 44]                   ; ht3_shift = 32 - ht3_bits in [8..31]
     shrx    r3d, r3d, r4d                           ; h(cur_pos + 2)
     prefetcht0 [r13 + r3*8]                         ; prefetch ht3[h(cur_pos + 2)] (~40-46c ahead)
@@ -425,13 +424,11 @@ cglobal %1, 1, 13, 16, -48, ctx
     ; Prime +2 lookahead ht3 hashes for pos_start (even) and pos_start + 1 (odd).
     ; Both loads read within [src + pos_start .. src + pos_end + 5) even when pos_end == pos_start + 1.
     mov     r4d, dword [rsp + 44]                   ; ht3_shift = 32 - ht3_bits in [8..31]
-    mov     r3d, dword [r11 + r0]                   ; src[pos_start .. pos_start + 3]
-    imul    r3d, r3d, HASH3_K32
+    imul    r3d, dword [r11 + r0], HASH3_K32        ; src[pos_start .. pos_start + 3]
     shrx    r3d, r3d, r4d                           ; h(pos_start)
     prefetcht0 [r13 + r3*8]
     mov     dword [rsp + 48], r3d                   ; h_even
-    mov     r3d, dword [r11 + r0 + 1]               ; src[pos_start + 1 .. pos_start + 4]
-    imul    r3d, r3d, HASH3_K32
+    imul    r3d, dword [r11 + r0 + 1], HASH3_K32    ; src[pos_start + 1 .. pos_start + 4]
     shrx    r3d, r3d, r4d                           ; h(pos_start + 1)
     prefetcht0 [r13 + r3*8]
     mov     dword [rsp + 52], r3d                   ; h_odd

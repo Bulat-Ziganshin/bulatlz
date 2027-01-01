@@ -171,18 +171,12 @@ typedef struct bulatlz_zstd_pipeline {
     bulatlz_opt_parser_zstd_prices    parser_prices;
     bulatlz_zstd_adaptive_price_state price_state;
     bulatlz_zstd_seq_buf              block_seqs;
-    bulatlz_aligned_buf               ht3;
-    uint32_t*                         short_dist;
-    size_t                            short_dist_cap;
     struct bzs_state*                 encoder_state;
     bulatlz_opt_parser_zstd_ctx       parser_ctx;
     bulatlz_opt_parser_zstd_kernel_fn p3_fn;
     const uint8_t*                    chunk_real_buf;
     uint32_t                          chunk_buf_logical_start;
     uint32_t                          chunk_logical_end;
-    uint32_t                          ht3_prev_hashed_end;
-    size_t                            ht3_zeroed_bytes;
-    bool                              ht3_dirty;
     bool                              use_s3;
     bool                              frame_started;
 } bulatlz_zstd_pipeline;
