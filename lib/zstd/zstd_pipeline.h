@@ -95,6 +95,9 @@ static inline void bulatlz_reset_opt_parser_zstd_block(bulatlz_opt_parser_zstd_c
     for (i = 1u; i < 32u; ++i) {
         ctx->dp[i] = BULATLZ_OPT_PARSER_INF32;
     }
+    for (i = 0u; i < ctx->long_cap; ++i) {
+        ctx->long_dp[i] = BULATLZ_OPT_PARSER_INF32;
+    }
 }
 
 /*
@@ -145,7 +148,7 @@ void bulatlz_zstd_adaptive_price_update_from_block(bulatlz_zstd_adaptive_price_s
  * by walking `best_flags[0..block_len]` backward from `(cur = block_len, in_lit = end_in_lit)`.
  * Returns false on allocation failure.
  */
-bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                        best_flags,
+bool bulatlz_traceback_opt_parser_zstd_block(const uint16_t*                       best_flags,
                                              uint32_t                              block_start,
                                              uint32_t                              block_len,
                                              bool                                  end_in_lit,

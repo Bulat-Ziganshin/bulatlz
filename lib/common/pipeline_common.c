@@ -32,6 +32,7 @@ void bulatlz_mf_workspace_destroy(bulatlz_mf_workspace* ws) {
         return;
     }
     bulatlz_match_buf_destroy(&ws->blk_matches);
+    free(ws->long_dp_bytes);
     free(ws->best_dp_bytes);
     bulatlz_aligned_buf_destroy(&ws->lut);
     bulatlz_aligned_buf_destroy(&ws->matches);
@@ -319,6 +320,7 @@ static bulatlz_status pipeline_prepare_hashtable(bulatlz_mf_workspace*          
 }
 
 static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          ws,
+                                                 bulatlz_codec                  codec,
                                                  const bulatlz_resolved_params* p,
                                                  size_t                         max_src_size,
                                                  uint32_t*                      out_max_blk_len) {
@@ -379,7 +381,8 @@ static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          
                       : p->block_size;
 
     if (p->pass >= 3u) {
-        const size_t need_dp = (size_t)max_blk_len + 1u;
+        /* Zstd Pass 3/4 stores 16-bit best_flags[]; DEFLATE uses the first byte of each entry. */
+        const size_t need_dp = ((size_t)max_blk_len + 1u) * sizeof(uint16_t);
         if (need_dp > ws->best_dp_cap) {
             uint8_t* dp = (uint8_t*)realloc(ws->best_dp_bytes, need_dp);
             if (dp == NULL) {
@@ -388,6 +391,21 @@ static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          
             }
             ws->best_dp_bytes = dp;
             ws->best_dp_cap   = need_dp;
+        }
+    }
+
+    if (p->pass >= 3u && codec == BULATLZ_CODEC_ZSTD) {
+        /* Zstd Pass 3/4 linear pending long-match buffer (capacity block_len + 258). */
+        const size_t need_long =
+            ((size_t)max_blk_len + (size_t)BULATLZ_OPT_ZSTD_MAX_MATCH_LEN + 2u) * sizeof(uint32_t);
+        if (need_long > ws->long_dp_cap) {
+            uint32_t* lp = (uint32_t*)realloc(ws->long_dp_bytes, need_long);
+            if (lp == NULL) {
+                ws->last_error = "heap allocation failed";
+                return BULATLZ_ERR_NOMEM;
+            }
+            ws->long_dp_bytes = lp;
+            ws->long_dp_cap   = need_long;
         }
     }
 
@@ -523,7 +541,7 @@ bulatlz_status bulatlz_pipeline_prepare(bulatlz_mf_workspace*    ws,
             return st;
         }
     }
-    st = pipeline_prepare_workspace(ws, &p, max_src_size, &max_blk_len);
+    st = pipeline_prepare_workspace(ws, ops->codec, &p, max_src_size, &max_blk_len);
     if (st != BULATLZ_OK) {
         return st;
     }
@@ -552,7 +570,7 @@ static bulatlz_status pipeline_begin_resolved(bulatlz_mf_workspace*          ws,
 
     /* Empty streams (pledged_src_size == 0) never execute Pass 1..3; skip scratch allocation. */
     if (pledged_src_size > 0u) {
-        st = pipeline_prepare_workspace(ws, p, scratch_src_size, &max_blk_len);
+        st = pipeline_prepare_workspace(ws, ops->codec, p, scratch_src_size, &max_blk_len);
         if (st != BULATLZ_OK) {
             return st;
         }

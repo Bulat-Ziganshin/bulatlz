@@ -100,6 +100,8 @@ typedef struct bulatlz_mf_workspace {
     bulatlz_aligned_buf lut;
     uint8_t*            best_dp_bytes;
     size_t              best_dp_cap;
+    uint32_t*           long_dp_bytes;
+    size_t              long_dp_cap;
     bulatlz_match_buf   blk_matches;
 
     bool                 lut_inited;

@@ -174,23 +174,28 @@ endstruc
 ; =============================================================================
 
 %define OPT_ZSTD_MAX_LEN        34
+%define OPT_ZSTD_MAX_MATCH_LEN  258
+%define OPT_ZSTD_LONG_MIN_LEN   35
+%define OPT_ZSTD_RENORM_CHUNK   512
+%define OPT_ZSTD_LEN_BITS       8
 %define OPT_ZSTD_MAX_LL         128
 
-; Fixed 4-alphabet RFC 8878 price tables for Zstd optimal parser (2336 bytes).
+; Fixed 4-alphabet RFC 8878 price tables for Zstd optimal parser (3232 bytes).
 struc OptParserZstdPrices
     .of_prices_lz:   resw 64   ; +0    (128 B: indexed by lzcnt64(dist + 3))
-    .lit_prices:     resd 256  ; +128  (1024 B: lit_price << 5)
-    .ml_packed:      resd 32   ; +1152 (128 B: Modulo-2 (ml_price << 5) | (len - 3), len 3..34)
-    .ll_prices:      resd 129  ; +1280 (516 B: ll_price(k) << 5, k = 0..128)
+    .lit_prices:     resd 256  ; +128  (1024 B: lit_price << 8)
+    .ml_packed:      resd 32   ; +1152 (128 B: Modulo-2 (ml_price << 8) | (len - 3), len 3..34)
+    .ll_prices:      resd 129  ; +1280 (516 B: ll_price(k) << 8, k = 0..128)
     .diff_ll:        resd 129  ; +1796 (516 B: signed ll_prices[k+1] - ll_prices[k], [128] = 0)
     ._pad:           resd 6    ; +2312 (24 B: pad to 32-byte multiple)
+    .ml_long_packed: resd 224  ; +2336 (896 B: linear (ml_price << 8) | (len - 3), len 35..258)
 endstruc
 
-%if OptParserZstdPrices_size != 2336
-    %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 2336)"
+%if OptParserZstdPrices_size != 3232
+    %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 3232)"
 %endif
 
-; Streaming context struct for 2-state AVX2 Zstd optimal parser (216 bytes).
+; Streaming context struct for 2-state AVX2 Zstd optimal parser (232 bytes).
 struc OptParserZstdCtx
     .src:            resq 1    ; +0
     .match_cur:      resq 1    ; +8
@@ -207,9 +212,12 @@ struc OptParserZstdCtx
     .litlen:         resd 1    ; +72  (in/out literal run length in [0..128])
     ._pad:           resd 1    ; +76
     .dp:             resd 32   ; +80  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
-    .best_flags:     resq 1    ; +208 (out: best_flags[pos_end - pos_start])
+    .best_flags:     resq 1    ; +208 (out: best_flags[pos_end - pos_start], uint16_t entries)
+    .long_dp:        resq 1    ; +216 (in/out linear long-match buffer, indexed (pos+len) - long_base)
+    .long_base:      resd 1    ; +224 (block base position subtracted from long buffer indices)
+    .long_cap:       resd 1    ; +228 (capacity of long_dp in uint32_t entries)
 endstruc
 
-%if OptParserZstdCtx_size != 216
-    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 216)"
+%if OptParserZstdCtx_size != 232
+    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 232)"
 %endif
