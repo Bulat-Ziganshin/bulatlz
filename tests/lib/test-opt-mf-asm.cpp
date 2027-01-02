@@ -1788,9 +1788,14 @@ bool run_verification_suite() {
                             zprices.diff_ll[k] = static_cast<int32_t>(zprices.ll_prices[k + 1u]) -
                                                  static_cast<int32_t>(zprices.ll_prices[k]);
                         }
+                        for (uint32_t c = 0u; c < BULATLZ_ZSTD_NUM_ML_CODES; ++c) {
+                            zprices.ml_code_prices[c] = static_cast<uint16_t>((6u + c) * 256u);
+                        }
                         bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1024u, 0u), bf_v(1024u, 0u);
                         std::vector<uint16_t> fm_ref(1024u, 0xCAFEu), fm_v(1024u, 0xDEADu);
+                        bulatlz_opt_zstd_long_match lm_ref[BULATLZ_OPT_ZSTD_LONG_MATCH_CAP]{};
+                        bulatlz_opt_zstd_long_match lm_v[BULATLZ_OPT_ZSTD_LONG_MATCH_CAP]{};
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
                         zcr.src = raw_slice.data(); zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 2048u; zcr.pos_end = 3072u;
@@ -1799,6 +1804,9 @@ bool run_verification_suite() {
                         for (uint32_t i = 1u; i < 32u; ++i) { zcr.dp[i] = BULATLZ_OPT_PARSER_INF32; }
                         zcr.best_flags = bf_ref.data();
                         zcr.first_match = fm_ref.data();
+                        zcr.long_matches = lm_ref;
+                        zcr.stretch_start = 2048u;
+                        zcr.block_end = kSliceLen;
 
                         zcv = zcr;
                         zcv.src = reinterpret_cast<const uint8_t*>(virt_addr);
@@ -1806,10 +1814,17 @@ bool run_verification_suite() {
                         zcv.pos_start = base_off + 2048u; zcv.pos_end = base_off + 3072u;
                         zcv.best_flags = bf_v.data();
                         zcv.first_match = fm_v.data();
+                        zcv.long_matches = lm_v;
+                        zcv.stretch_start = base_off + 2048u;
+                        zcv.block_end = base_off + kSliceLen;
 
                         const uint64_t cr = bulatlz_asm_opt_parser_zstd_k3_avx2(&zcr);
                         const uint64_t cv = bulatlz_asm_opt_parser_zstd_k3_avx2(&zcv);
-                        virt_ok &= (cr == cv) && (bf_ref == bf_v) && (fm_ref == fm_v);
+                        virt_ok &= (cr == cv) && (bf_ref == bf_v) && (fm_ref == fm_v)
+                                && (zcv.pos_cur == zcr.pos_cur + base_off)
+                                && (zcr.long_match_count == zcv.long_match_count)
+                                && (zcr.long_match_count == 0u
+                                    || std::memcmp(lm_ref, lm_v, zcr.long_match_count * sizeof(bulatlz_opt_zstd_long_match)) == 0);
                     }
 
                     // Synthetic 2/4 GiB wraparound: age t_virt by base_off -> table must equal t_ref bit-for-bit!
@@ -1963,9 +1978,14 @@ bool run_verification_suite() {
                             zprices.diff_ll[k] = static_cast<int32_t>(zprices.ll_prices[k + 1u]) -
                                                  static_cast<int32_t>(zprices.ll_prices[k]);
                         }
+                        for (uint32_t c = 0u; c < BULATLZ_ZSTD_NUM_ML_CODES; ++c) {
+                            zprices.ml_code_prices[c] = static_cast<uint16_t>((6u + c) * 256u);
+                        }
                         bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1536u, 0u), bf_v(1536u, 0u);
                         std::vector<uint16_t> fm_ref(1536u, 0xCAFEu), fm_v(1536u, 0xDEADu);
+                        bulatlz_opt_zstd_long_match lm_ref[BULATLZ_OPT_ZSTD_LONG_MATCH_CAP]{};
+                        bulatlz_opt_zstd_long_match lm_v[BULATLZ_OPT_ZSTD_LONG_MATCH_CAP]{};
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
                         zcr.src = low_mem; zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 1024u; zcr.pos_end = 2560u;
@@ -1974,6 +1994,9 @@ bool run_verification_suite() {
                         for (uint32_t i = 1u; i < 32u; ++i) { zcr.dp[i] = BULATLZ_OPT_PARSER_INF32; }
                         zcr.best_flags = bf_ref.data();
                         zcr.first_match = fm_ref.data();
+                        zcr.long_matches = lm_ref;
+                        zcr.stretch_start = 1024u;
+                        zcr.block_end = kSliceLen;
 
                         zcv = zcr;
                         zcv.src = nullptr;
@@ -1981,9 +2004,16 @@ bool run_verification_suite() {
                         zcv.pos_start = low_pos + 1024u; zcv.pos_end = low_pos + 2560u;
                         zcv.best_flags = bf_v.data();
                         zcv.first_match = fm_v.data();
+                        zcv.long_matches = lm_v;
+                        zcv.stretch_start = low_pos + 1024u;
+                        zcv.block_end = low_pos + kSliceLen;
 
                         virt_ok &= (bulatlz_asm_opt_parser_zstd_k3_avx2(&zcr) ==
-                                    bulatlz_asm_opt_parser_zstd_k3_avx2(&zcv)) && (bf_ref == bf_v) && (fm_ref == fm_v);
+                                    bulatlz_asm_opt_parser_zstd_k3_avx2(&zcv)) && (bf_ref == bf_v) && (fm_ref == fm_v)
+                                && (zcv.pos_cur == zcr.pos_cur + low_pos)
+                                && (zcr.long_match_count == zcv.long_match_count)
+                                && (zcr.long_match_count == 0u
+                                    || std::memcmp(lm_ref, lm_v, zcr.long_match_count * sizeof(bulatlz_opt_zstd_long_match)) == 0);
                     }
 
 #ifdef _WIN32

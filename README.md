@@ -30,7 +30,7 @@ The repository ships three components:
 
 BulatLZ 0.1.0 is an early research release, **not production-ready**:
 
-* **Binary files:** on binary data (such as executables), v0.1 currently trails zstd in compression ratio — mainly because the AVX2 kernels do not yet support long matches (len > 34), auxiliary 3-/4-byte match layers, or Zstandard repeat offsets (repcodes).
+* **Binary files:** on binary data (such as executables), v0.1 currently trails zstd in compression ratio — mainly because the AVX2 kernels do not yet support Zstandard repeat offsets (repcodes) or multi-way 3-/4-byte match layers.
 * **DEFLATE backend:** emits valid raw RFC 1951 streams (no gzip or zlib wrapper), but is not yet competitive with [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate).
 * **Compression only:** no decompressor is included — decode outputs with stock zstd, libzstd, zlib, or libdeflate.
 * **x86-64 with AVX2 required:** compression requires an x86-64 OS and an x86-64-v3 CPU (AVX2, BMI1/BMI2, LZCNT — Intel Haswell / AMD Zen 1 or newer); there is no 32-bit x86, ARM64, or scalar fallback yet. Of course, produced .zst files decompress anywhere.
@@ -40,7 +40,7 @@ BulatLZ 0.1.0 is an early research release, **not production-ready**:
 
 ## Future Directions
 
-* **Full match coverage:** short and long matches plus repcodes to close the gap on binary data and in the DEFLATE backend.
+* **Full match coverage:** Zstandard repeat offsets (repcodes), DEFLATE long matches, and multi-way short-match layers to close the gap on binary data and in the DEFLATE backend.
 * **Wider speed/ratio range:** competitive modes beyond -8..-15.
 * **More SIMD targets:** AVX-512 and ARM NEON kernels.
 * **Additional codecs:** LZ4, LZMA, and other LZ-family formats.

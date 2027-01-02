@@ -191,7 +191,7 @@ lz includes independent AVX2 pipelines implemented in [deflate_pipeline.c](../li
 | `-pass0` | Disable ASM mode (use the reference pipeline). | *(default)* |
 | `-pass1` | Run ASM Pass 1 (2D hash-table candidate generator) only. | *(off)* |
 | `-pass2` | Run ASM Pass 1 + Pass 2 (match length extension & Pareto filter). | *(off)* |
-| `-pass3` | Run ASM Pass 1 + Pass 2 + forward AVX2 Optimal Parser: DEFLATE (lengths N..32, fixed RFC 1951 static prices) or, with `-zstd`, 2-state Zstd (lengths N..34, RFC 8878 default prices), with inline 3–4-byte short-match lookup when `-l3` is selected (see [library.md](library.md#7-compression-pipeline-architecture)). | *(off)* |
+| `-pass3` | Run ASM Pass 1 + Pass 2 + forward AVX2 Optimal Parser: DEFLATE (lengths N..32, fixed RFC 1951 static prices) or, with `-zstd`, 2-state Zstd (DP lengths N..34 plus greedy long matches up to `min(max_match_len, block_size)`, RFC 8878 default prices), with inline 3–4-byte short-match lookup when `-l3` is selected (see [library.md](library.md#7-compression-pipeline-architecture)). | *(off)* |
 | `-pass4` | Run full ASM Pass 1..4: adds backward traceback, real bitstream encoding, and inter-block adaptive price recalculation. Defaults to DEFLATE (`-d32k -h128k -l4 -m258`), or Zstandard with `-zstd` (`-l4 -b128k -m256`, default `-d1g` clamped to filesize). May be combined with `-o<file>`. | *(off)* |
 | `-zstd` | Select the Zstd RFC 8878 model: reference estimator / .zst encoder in `-pass0`, or 2-state AVX2 Zstd pipeline in `-pass1..-pass4` (`dictsize <= 2 GiB`, `block_size <= 128 KiB`). | *(off)* |
 | `-deflate` | Pure preset equivalent to `-d32k -h128k -l4` (in ASM mode, `-l4` automatically selects the fast 4-byte-hash D=2 Pass 1 kernel). | *(off)* |
@@ -210,7 +210,7 @@ lz includes independent AVX2 pipelines implemented in [deflate_pipeline.c](../li
   * `-w<N>`: hash-table row width W; **must be 8, 16, or 32** (default: 8).
   * `-d<S>`: dictionary window size in Pass 1 (rejects candidates with `cur - pos >= dictsize` as well as empty `pos == 0` table slots, matching the reference match finder) and default hash-table budget when `-h` is omitted. In DEFLATE `-pass4`, defaults to 32k and must be <= 32,768; in `-zstd -pass4`, up to 2 GiB.
   * `-h<S>`: hash-table budget (defaults to clamped `dictsize`, or 128k in DEFLATE `-pass4`; rounded to a power of 2 in rows of `W * 8` bytes; capped at **32 GiB** because row qword offsets are 32-bit with `*8` SIB scaling).
-  * `-m<N>`: `max_match_len` (default: 256, or 258 in DEFLATE `-pass4`; `-pass2` / `-pass3` / `-pass4` require `max_match_len >= M`; `-pass3` / `-pass4` truncate match lengths > 32 for DEFLATE and > 34 for Zstd).
+  * `-m<N>`: `max_match_len` (default: 256, or 258 in DEFLATE `-pass4`; `-pass2..-pass4` require `max_match_len >= M`; DEFLATE `-pass3` / `-pass4` truncate match lengths > 32, while `-zstd -pass3` / `-pass4` support matches up to `min(max_match_len, block_size)` via greedy jumps above 34).
   * `-b<S>`: DP / codec block size in `-pass3` / `-pass4` (default: 128k, max 128k for `-zstd`; ignored by `-pass1` / `-pass2`).
   * `-o<file>`: writes the compressed bitstream produced by `-pass0` or `-pass4` (raw RFC 1951 DEFLATE by default, or .zst with `-zstd`; rejected with `-pass1..-pass3`).
 * **Ignored:** `-t`, `-s`/`-s-`, `-i`/`-i-`, `-bt`/`-bt-`, `-f`, and any auxiliary (non-last) `-l` layers.

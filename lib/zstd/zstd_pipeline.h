@@ -23,7 +23,6 @@ extern "C" {
 #endif
 
 #define BULATLZ_ZSTD_NUM_LL_CODES 36u
-#define BULATLZ_ZSTD_NUM_ML_CODES 53u
 #define BULATLZ_ZSTD_NUM_OF_CODES 32u
 #define BULATLZ_ZSTD_MAX_LIT_BITS 11u
 #define BULATLZ_ZSTD_MAX_LL_BITS  11u
@@ -161,8 +160,27 @@ void bulatlz_zstd_adaptive_price_update_from_block(bulatlz_zstd_adaptive_price_s
  * When `short_dist != NULL`, matches with `len <= BULATLZ_HT3_SHORT_MAX_LEN` also consider
  * packed `short_dist[cur] = (short_len << BULATLZ_HT3_SHORT_LEN_SHIFT) | dist` alongside
  * `blk_matches` (zero src reads or memcmp).
+ * When `num_long_matches > 0`, sorted side-band `long_matches[]` entries (len > 34) are
+ * matched by `cur == long_matches[w].end_rel` before inspecting `best_flags[cur]`.
  * Returns false on allocation failure.
  */
+bool bulatlz_traceback_opt_parser_zstd_block_ex(const uint8_t*                        best_flags,
+                                                uint32_t                              block_start,
+                                                uint32_t                              block_len,
+                                                bool                                  end_in_lit,
+                                                const uint32_t*                       blk_cur,
+                                                const uint32_t*                       blk_pos,
+                                                const uint32_t*                       blk_len,
+                                                size_t                                blk_match_count,
+                                                const uint32_t*                       short_dist,
+                                                const bulatlz_opt_parser_zstd_prices* prices,
+                                                const bulatlz_opt_zstd_long_match*    long_matches,
+                                                size_t                                num_long_matches,
+                                                bulatlz_zstd_seq_buf*                 out_seqs,
+                                                uint32_t*                             out_last_lit_len,
+                                                uint64_t*                             out_literals,
+                                                uint64_t*                             out_matches);
+
 bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                        best_flags,
                                              uint32_t                              block_start,
                                              uint32_t                              block_len,
@@ -188,6 +206,7 @@ typedef struct bulatlz_zstd_pipeline {
     bulatlz_zstd_seq_buf              block_seqs;
     struct bzs_state*                 encoder_state;
     bulatlz_opt_parser_zstd_ctx       parser_ctx;
+    bulatlz_opt_zstd_long_match       long_matches[BULATLZ_OPT_ZSTD_LONG_MATCH_CAP];
     bulatlz_opt_parser_zstd_kernel_fn p3_fn;
     const uint8_t*                    chunk_real_buf;
     uint32_t                          chunk_buf_logical_start;

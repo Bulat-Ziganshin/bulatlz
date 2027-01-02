@@ -212,9 +212,17 @@ void bulatlz_zstd_adaptive_price_rebuild(bulatlz_zstd_adaptive_price_state* st,
     }
     bulatlz_rebuild_zstd_diff_ll(prices);
 
-    /* 3. Match Length codes (normalized over [min_ml_code .. max_ml_code]) -> ml_packed[0..31] */
+    /* 3. Match Length codes (normalized over [min_ml_code .. max_ml_code]) -> ml_code_prices[0..52] + ml_packed[0..31] */
     for (c = st->min_ml_code; c <= st->max_ml_code; ++c) {
         total_ml += (st->ml_freq[c] > 1u) ? st->ml_freq[c] : 1u;
+    }
+    for (c = 0u; c < BULATLZ_ZSTD_NUM_ML_CODES; ++c) {
+        const uint32_t price = zstd_calc_sym_price(st->ml_freq[c], total_ml, BULATLZ_ZSTD_MAX_ML_BITS)
+                             + (uint32_t)k_zstd_ml_extra_bits[c] * BULATLZ_OPT_PARSER_BIT_SCALE;
+        prices->ml_code_prices[c] = (uint16_t)price;
+    }
+    for (c = BULATLZ_ZSTD_NUM_ML_CODES; c < 64u; ++c) {
+        prices->ml_code_prices[c] = 0u;
     }
     for (len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
         const uint32_t ml_k   = len - BULATLZ_OPT_ZSTD_MIN_LEN;
@@ -222,10 +230,8 @@ void bulatlz_zstd_adaptive_price_rebuild(bulatlz_zstd_adaptive_price_state* st,
         if (len < st->min_match_len || len > st->max_match_len) {
             packed = BULATLZ_OPT_PARSER_INVALID_LEN_PACKED | ml_k;
         } else {
-            const uint32_t ml_c  = zstd_ml_code(len);
-            const uint32_t price = zstd_calc_sym_price(st->ml_freq[ml_c], total_ml, BULATLZ_ZSTD_MAX_ML_BITS)
-                                 + (uint32_t)k_zstd_ml_extra_bits[ml_c] * BULATLZ_OPT_PARSER_BIT_SCALE;
-            packed = (price << BULATLZ_OPT_PARSER_LEN_BITS) | ml_k;
+            const uint32_t price = (uint32_t)prices->ml_code_prices[zstd_ml_code(len)];
+            packed               = (price << BULATLZ_OPT_PARSER_LEN_BITS) | ml_k;
         }
         prices->ml_packed[bulatlz_opt_parser_dp_slot(ml_k)] = packed;
     }
@@ -342,23 +348,26 @@ void bulatlz_zstd_adaptive_price_update_from_block(bulatlz_zstd_adaptive_price_s
     bulatlz_zstd_adaptive_price_rebuild(st, prices, block_lit_freq, block_lits);
 }
 
-bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                        best_flags,
-                                             uint32_t                              block_start,
-                                             uint32_t                              block_len,
-                                             bool                                  end_in_lit,
-                                             const uint32_t*                       blk_cur,
-                                             const uint32_t*                       blk_pos,
-                                             const uint32_t*                       blk_len,
-                                             size_t                                blk_match_count,
-                                             const uint32_t*                       short_dist,
-                                             const bulatlz_opt_parser_zstd_prices* prices,
-                                             bulatlz_zstd_seq_buf*                 out_seqs,
-                                             uint32_t*                             out_last_lit_len,
-                                             uint64_t*                             out_literals,
-                                             uint64_t*                             out_matches) {
+bool bulatlz_traceback_opt_parser_zstd_block_ex(const uint8_t*                        best_flags,
+                                                uint32_t                              block_start,
+                                                uint32_t                              block_len,
+                                                bool                                  end_in_lit,
+                                                const uint32_t*                       blk_cur,
+                                                const uint32_t*                       blk_pos,
+                                                const uint32_t*                       blk_len,
+                                                size_t                                blk_match_count,
+                                                const uint32_t*                       short_dist,
+                                                const bulatlz_opt_parser_zstd_prices* prices,
+                                                const bulatlz_opt_zstd_long_match*    long_matches,
+                                                size_t                                num_long_matches,
+                                                bulatlz_zstd_seq_buf*                 out_seqs,
+                                                uint32_t*                             out_last_lit_len,
+                                                uint64_t*                             out_literals,
+                                                uint64_t*                             out_matches) {
     uint32_t cur          = block_len;
     bool     in_lit       = end_in_lit;
     size_t   m_idx        = blk_match_count;
+    size_t   long_idx     = num_long_matches;
     uint32_t lit_run      = 0u;
     uint32_t last_lits    = 0u;
     bool     has_match    = false;
@@ -371,10 +380,7 @@ bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                     
 
     while (cur > 0u) {
         uint32_t len;
-        uint32_t abs_pos;
-        uint32_t best_dist  = 0u;
-        uint32_t best_price = UINT32_MAX;
-        size_t   scan;
+        uint32_t best_dist = 0u;
 
         if (in_lit) {
             --cur;
@@ -384,40 +390,52 @@ bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                     
             continue;
         }
 
-        len = (uint32_t)(best_flags[cur] & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK) + BULATLZ_OPT_ZSTD_MIN_LEN;
-        assert(len >= BULATLZ_OPT_ZSTD_MIN_LEN && len <= cur);
-        cur -= len;
+        if (long_idx > 0u && cur == long_matches[long_idx - 1u].end_rel) {
+            --long_idx;
+            len       = long_matches[long_idx].len;
+            best_dist = long_matches[long_idx].dist;
+            assert(len > BULATLZ_OPT_ZSTD_MAX_LEN && len <= cur && best_dist >= 1u);
+            cur -= len;
+        } else {
+            uint32_t abs_pos;
+            uint32_t best_price = UINT32_MAX;
+            size_t   scan;
 
-        abs_pos = block_start + cur;
-        while (m_idx > 0u && blk_cur[m_idx - 1u] > abs_pos) {
-            --m_idx;
-        }
+            len = (uint32_t)(best_flags[cur] & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK) + BULATLZ_OPT_ZSTD_MIN_LEN;
+            assert(len >= BULATLZ_OPT_ZSTD_MIN_LEN && len <= cur);
+            cur -= len;
 
-        scan = m_idx;
-        while (scan > 0u && blk_cur[scan - 1u] == abs_pos) {
-            --scan;
-            if (blk_len[scan] >= len) {
-                const uint32_t dist  = abs_pos - blk_pos[scan];
-                const uint32_t price = prices->of_prices_lz[bulatlz_zstd_of_lz_index(dist)];
-                if (price < best_price) {
-                    best_price = price;
-                    best_dist  = dist;
+            abs_pos = block_start + cur;
+            while (m_idx > 0u && blk_cur[m_idx - 1u] > abs_pos) {
+                --m_idx;
+            }
+
+            scan = m_idx;
+            while (scan > 0u && blk_cur[scan - 1u] == abs_pos) {
+                --scan;
+                if (blk_len[scan] >= len) {
+                    const uint32_t dist  = abs_pos - blk_pos[scan];
+                    const uint32_t price = prices->of_prices_lz[bulatlz_zstd_of_lz_index(dist)];
+                    if (price < best_price) {
+                        best_price = price;
+                        best_dist  = dist;
+                    }
                 }
             }
-        }
-        m_idx = scan;
-        if (short_dist != NULL && len <= BULATLZ_HT3_SHORT_MAX_LEN) {
-            const uint32_t sv = short_dist[cur];
-            if ((sv >> BULATLZ_HT3_SHORT_LEN_SHIFT) >= len) {
-                const uint32_t sdist = sv & BULATLZ_HT3_SHORT_DIST_MASK;
-                const uint32_t price = prices->of_prices_lz[bulatlz_zstd_of_lz_index(sdist)];
-                if (price < best_price) {
-                    best_price = price;
-                    best_dist  = sdist;
+            m_idx = scan;
+            if (short_dist != NULL && len <= BULATLZ_HT3_SHORT_MAX_LEN) {
+                const uint32_t sv = short_dist[cur];
+                if ((sv >> BULATLZ_HT3_SHORT_LEN_SHIFT) >= len) {
+                    const uint32_t sdist = sv & BULATLZ_HT3_SHORT_DIST_MASK;
+                    const uint32_t price = prices->of_prices_lz[bulatlz_zstd_of_lz_index(sdist)];
+                    if (price < best_price) {
+                        best_price = price;
+                        best_dist  = sdist;
+                    }
                 }
             }
+            assert(best_dist >= 1u);
         }
-        assert(best_dist >= 1u);
 
         if (!has_match) {
             last_lits = lit_run;
@@ -439,6 +457,7 @@ bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                     
     }
 
     assert(!in_lit);
+    assert(long_idx == 0u);
     if (!has_match) {
         last_lits = lit_run;
     } else {
@@ -464,6 +483,38 @@ bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                     
     *out_literals    += lits;
     *out_matches     += mats;
     return true;
+}
+
+bool bulatlz_traceback_opt_parser_zstd_block(const uint8_t*                        best_flags,
+                                             uint32_t                              block_start,
+                                             uint32_t                              block_len,
+                                             bool                                  end_in_lit,
+                                             const uint32_t*                       blk_cur,
+                                             const uint32_t*                       blk_pos,
+                                             const uint32_t*                       blk_len,
+                                             size_t                                blk_match_count,
+                                             const uint32_t*                       short_dist,
+                                             const bulatlz_opt_parser_zstd_prices* prices,
+                                             bulatlz_zstd_seq_buf*                 out_seqs,
+                                             uint32_t*                             out_last_lit_len,
+                                             uint64_t*                             out_literals,
+                                             uint64_t*                             out_matches) {
+    return bulatlz_traceback_opt_parser_zstd_block_ex(best_flags,
+                                                      block_start,
+                                                      block_len,
+                                                      end_in_lit,
+                                                      blk_cur,
+                                                      blk_pos,
+                                                      blk_len,
+                                                      blk_match_count,
+                                                      short_dist,
+                                                      prices,
+                                                      NULL,
+                                                      0u,
+                                                      out_seqs,
+                                                      out_last_lit_len,
+                                                      out_literals,
+                                                      out_matches);
 }
 
 static inline bool zstd_use_s3(const bulatlz_resolved_params* p) {
@@ -611,6 +662,7 @@ static uint64_t zstd_opt_parser_s3_tail_c(bulatlz_opt_parser_zstd_ctx* ctx,
     if (ctx->pos_start >= ctx->pos_end) {
         const uint32_t c_m = ctx->dp_M_cur >> BULATLZ_OPT_PARSER_LEN_BITS;
         const uint32_t c_l = (ctx->dp_L - prices->ll_prices[ctx->litlen]) >> BULATLZ_OPT_PARSER_LEN_BITS;
+        ctx->pos_cur = ctx->pos_start;
         return ctx->cost_base + (uint64_t)((c_l < c_m) ? c_l : c_m);
     }
 
@@ -749,6 +801,7 @@ static uint64_t zstd_opt_parser_s3_tail_c(bulatlz_opt_parser_zstd_ctx* ctx,
         ctx->dp_L      = dp_L;
         ctx->litlen    = litlen;
         ctx->match_idx = m_idx;
+        ctx->pos_cur   = ctx->pos_end;
     }
 
     {
@@ -777,9 +830,10 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
             default: pipe->p3_fn = &bulatlz_asm_opt_parser_zstd_k5_avx2; break;
         }
         memset(&pipe->parser_ctx, 0, sizeof(pipe->parser_ctx));
-        pipe->parser_ctx.src     = (const uint8_t*)runner->src_virt_base;
-        pipe->parser_ctx.matches = matches;
-        pipe->parser_ctx.prices  = &pipe->parser_prices;
+        pipe->parser_ctx.src          = (const uint8_t*)runner->src_virt_base;
+        pipe->parser_ctx.matches      = matches;
+        pipe->parser_ctx.prices       = &pipe->parser_prices;
+        pipe->parser_ctx.long_matches = pipe->long_matches;
         bulatlz_reset_opt_parser_zstd_block(&pipe->parser_ctx);
         return;
     }
@@ -798,23 +852,50 @@ static void zstd_init_parser(bulatlz_mf_workspace*          ws,
     pipe->parser_ctx.src            = (const uint8_t*)runner->src_virt_base;
     pipe->parser_ctx.matches        = matches;
     pipe->parser_ctx.prices         = &pipe->parser_prices;
+    pipe->parser_ctx.long_matches   = pipe->long_matches;
     pipe->parser_ctx.short_max_dist = bulatlz_ht3_short_max_dist(p->dict_size);
     pipe->parser_ctx.ht3            = (bulatlz_ht3_entry*)ws->ht3.ptr;
     pipe->parser_ctx.ht3_shift      = p->ht3_shift;
     bulatlz_reset_opt_parser_zstd_block(&pipe->parser_ctx);
 }
 
-static void zstd_run_parser_slice(bulatlz_mf_workspace*  ws,
-                                  bulatlz_zstd_pipeline* pipe,
-                                  uint32_t               pos_start,
-                                  uint32_t               pos_end,
-                                  uint32_t               stretch_start,
-                                  uint32_t               match_offset) {
+static void zstd_warmup_ht3_long_tail(bulatlz_mf_workspace*  ws,
+                                      bulatlz_zstd_pipeline* pipe,
+                                      uint32_t               ht3_shift,
+                                      uint32_t               p,
+                                      uint32_t               q) {
+    const uint32_t genuine_end = bulatlz_ht3_genuine_end(pipe->chunk_logical_end);
+    const uint32_t target      = (q < genuine_end) ? q : genuine_end;
+    if (p < target) {
+        const uint32_t span    = target - p;
+        const uint32_t w_start = (span > BULATLZ_OPT_ZSTD_HT3_SKIP_WARMUP)
+                                     ? (target - BULATLZ_OPT_ZSTD_HT3_SKIP_WARMUP)
+                                     : p;
+        bulatlz_ht3_warmup_range((bulatlz_ht3_entry*)ws->ht3.ptr,
+                                 ht3_shift,
+                                 pipe->chunk_real_buf,
+                                 pipe->chunk_buf_logical_start,
+                                 w_start,
+                                 target);
+        bulatlz_ws_record_ht3_hashed(ws, w_start, target, pipe->chunk_logical_end);
+    }
+}
+
+static uint32_t zstd_run_parser_slice(bulatlz_mf_workspace*  ws,
+                                      bulatlz_zstd_pipeline* pipe,
+                                      uint32_t               pos_start,
+                                      uint32_t               pos_end,
+                                      uint32_t               stretch_start,
+                                      uint32_t               block_end,
+                                      uint32_t               match_offset) {
     bulatlz_opt_parser_zstd_ctx* const c3           = &pipe->parser_ctx;
     const uint32_t* const              matches_base = bulatlz_aligned_buf_u32(&ws->matches);
     const uint32_t                     rel_start    = pos_start - stretch_start;
 
-    c3->matches = matches_base;
+    c3->matches       = matches_base;
+    c3->long_matches  = pipe->long_matches;
+    c3->stretch_start = stretch_start;
+    c3->block_end     = block_end;
     if (!pipe->use_s3) {
         c3->pos_start   = pos_start;
         c3->pos_end     = pos_end;
@@ -822,14 +903,18 @@ static void zstd_run_parser_slice(bulatlz_mf_workspace*  ws,
         c3->best_flags  = ws->best_dp_bytes + rel_start;
         c3->first_match = ws->first_match + rel_start;
         (void)pipe->p3_fn(c3);
-        return;
+        return c3->pos_cur;
     }
 
     {
         const uint32_t safe_asm_end = bulatlz_ht3_safe_asm_end(pipe->chunk_logical_end);
         const uint32_t asm_end      = (pos_end < safe_asm_end) ? pos_end : safe_asm_end;
+        uint32_t       q            = pos_start;
 
         if (pos_start < asm_end) {
+            const uint32_t prev_long_count = c3->long_match_count;
+            bool           exited_on_long  = false;
+
             c3->pos_start   = pos_start;
             c3->pos_end     = asm_end;
             c3->match_idx   = match_offset;
@@ -837,9 +922,17 @@ static void zstd_run_parser_slice(bulatlz_mf_workspace*  ws,
             c3->first_match = ws->first_match + rel_start;
             c3->short_dist  = ws->short_dist + rel_start;
             (void)pipe->p3_fn(c3);
-            if (asm_end < pos_end) {
-                const uint32_t rel_tail = asm_end - stretch_start;
-                c3->pos_start   = asm_end;
+            q = c3->pos_cur;
+
+            exited_on_long = (c3->long_match_count > prev_long_count &&
+                              pipe->long_matches[c3->long_match_count - 1u].end_rel == (q - stretch_start));
+            if (exited_on_long) {
+                const uint32_t lm_len = pipe->long_matches[c3->long_match_count - 1u].len;
+                zstd_warmup_ht3_long_tail(ws, pipe, c3->ht3_shift, q - lm_len, q);
+            }
+            if (q < pos_end) {
+                const uint32_t rel_tail = q - stretch_start;
+                c3->pos_start   = q;
                 c3->pos_end     = pos_end;
                 c3->best_flags  = ws->best_dp_bytes + rel_tail;
                 c3->first_match = ws->first_match + rel_tail;
@@ -848,6 +941,7 @@ static void zstd_run_parser_slice(bulatlz_mf_workspace*  ws,
                                                 pipe->chunk_real_buf,
                                                 pipe->chunk_buf_logical_start,
                                                 pipe->chunk_logical_end);
+                q = c3->pos_cur;
             }
         } else {
             c3->pos_start   = pos_start;
@@ -860,9 +954,11 @@ static void zstd_run_parser_slice(bulatlz_mf_workspace*  ws,
                                             pipe->chunk_real_buf,
                                             pipe->chunk_buf_logical_start,
                                             pipe->chunk_logical_end);
+            q = c3->pos_cur;
         }
 
-        bulatlz_ws_record_ht3_hashed(ws, pos_start, pos_end, pipe->chunk_logical_end);
+        bulatlz_ws_record_ht3_hashed(ws, pos_start, q, pipe->chunk_logical_end);
+        return q;
     }
 }
 
@@ -886,15 +982,22 @@ static void zstd_close_stretch(bulatlz_mf_workspace*  ws,
                                bool*                  out_next_in_lit) {
     bulatlz_opt_parser_zstd_ctx* const          c3          = &pipe->parser_ctx;
     const bulatlz_opt_parser_zstd_prices* const prices      = &pipe->parser_prices;
-    const uint32_t                              stretch_len = stretch_end - stretch_start;
-    const uint32_t                              end_rel_M   = c3->dp_M_cur >> BULATLZ_OPT_PARSER_LEN_BITS;
-    const uint32_t                              end_rel_L   =
+    const uint32_t                              stretch_len   = stretch_end - stretch_start;
+    const bool                                  ended_on_long =
+        (c3->long_match_count > 0u &&
+         pipe->long_matches[c3->long_match_count - 1u].end_rel == stretch_len);
+    const uint32_t                              end_rel_M     = c3->dp_M_cur >> BULATLZ_OPT_PARSER_LEN_BITS;
+    const uint32_t                              end_rel_L     =
         (c3->dp_L - prices->ll_prices[c3->litlen]) >> BULATLZ_OPT_PARSER_LEN_BITS;
-    bool                                        end_in_lit  = false;
-    uint32_t                                    q           = stretch_end;
-    uint8_t                                     q_flag_byte = 0u;
+    bool                                        end_in_lit    = false;
+    uint32_t                                    q             = stretch_end;
+    uint8_t                                     q_flag_byte   = 0u;
 
-    if (stretch_end == blk->next_block_end) {
+    if (ended_on_long) {
+        end_in_lit       = false;
+        q                = stretch_end;
+        blk->total_cost += c3->cost_base;
+    } else if (stretch_end == blk->next_block_end) {
         end_in_lit       = (end_rel_L < end_rel_M);
         blk->total_cost += c3->cost_base + (uint64_t)(end_in_lit ? end_rel_L : end_rel_M);
         q                = stretch_end;
@@ -955,22 +1058,24 @@ static void zstd_close_stretch(bulatlz_mf_workspace*  ws,
             /* Bit 5 = 0 stops matches starting at 0; bit 7 = 1 stops literal runs at 0. */
             ws->best_dp_bytes[0] = BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M;
         }
-        if (!end_in_lit) {
+        if (!end_in_lit && !ended_on_long) {
             ws->best_dp_bytes[q - stretch_start] = q_flag_byte;
         }
 
         memset(&tb, 0, sizeof(tb));
-        tb.best_flags  = ws->best_dp_bytes;
-        tb.first_match = ws->first_match;
-        tb.blk_cur     = matches_base;
-        tb.blk_pos     = matches_base + BULATLZ_OUT_STRIDE_U32;
-        tb.blk_len     = matches_base + 2u * BULATLZ_OUT_STRIDE_U32;
-        tb.short_dist  = pipe->use_s3 ? ws->short_dist : NULL;
-        tb.prices      = prices;
-        tb.out_seqs    = pipe->block_seqs.data + prev_size;
-        tb.block_start = stretch_start;
-        tb.block_len   = q - stretch_start;
-        tb.end_in_lit  = end_in_lit ? 1u : 0u;
+        tb.best_flags       = ws->best_dp_bytes;
+        tb.first_match      = ws->first_match;
+        tb.blk_cur          = matches_base;
+        tb.blk_pos          = matches_base + BULATLZ_OUT_STRIDE_U32;
+        tb.blk_len          = matches_base + 2u * BULATLZ_OUT_STRIDE_U32;
+        tb.short_dist       = pipe->use_s3 ? ws->short_dist : NULL;
+        tb.prices           = prices;
+        tb.out_seqs         = pipe->block_seqs.data + prev_size;
+        tb.block_start      = stretch_start;
+        tb.block_len        = q - stretch_start;
+        tb.end_in_lit       = end_in_lit ? 1u : 0u;
+        tb.long_matches     = pipe->long_matches;
+        tb.num_long_matches = c3->long_match_count;
 
         nseq = bulatlz_asm_traceback_zstd_avx2(&tb);
         if (nseq > 0u) {
@@ -983,6 +1088,8 @@ static void zstd_close_stretch(bulatlz_mf_workspace*  ws,
         blk->total_literals   += (uint64_t)tb.out_literals;
         blk->total_match_toks += (uint64_t)nseq;
     }
+
+    c3->long_match_count = 0u;
 
     if (q < blk->next_block_end) {
         if (end_in_lit) {
@@ -1071,6 +1178,8 @@ static bulatlz_status zstd_run_chunk_blocks(bulatlz_mf_workspace*  ws,
             uint32_t       q             = 0u;
             bool           next_in_lit   = false;
 
+            pipe->parser_ctx.long_match_count = 0u;
+
             while (blk->parsed_pos < stretch_limit) {
                 if (cur < runner->limit && cur < stretch_limit) {
                     uint32_t       nout = 0u;
@@ -1078,6 +1187,7 @@ static bulatlz_status zstd_run_chunk_blocks(bulatlz_mf_workspace*  ws,
                                                      ? runner->limit
                                                      : stretch_limit;
                     bulatlz_status st;
+                    uint32_t       q_slice;
 
                     if (stretch_match_count > BULATLZ_STRETCH_MATCH_FLUSH_LIMIT) {
                         break;
@@ -1094,14 +1204,51 @@ static bulatlz_status zstd_run_chunk_blocks(bulatlz_mf_workspace*  ws,
                     if (st != BULATLZ_OK) {
                         return st;
                     }
-                    zstd_run_parser_slice(ws, pipe, blk->parsed_pos, cur, s, stretch_match_count);
+                    /* Clamp the last 34 positions of a non-final block so len > 34 never fires there. */
+                    if (blk->next_block_end < runner->logical_end &&
+                        nout > 0u &&
+                        cur + BULATLZ_OPT_ZSTD_MAX_LEN > blk->next_block_end) {
+                        uint32_t* const out_cur    = matches_base;
+                        uint32_t* const out_len    = matches_base + 2u * BULATLZ_OUT_STRIDE_U32;
+                        const uint32_t  tail_start = (blk->next_block_end > BULATLZ_OPT_ZSTD_MAX_LEN)
+                                                         ? (blk->next_block_end - BULATLZ_OPT_ZSTD_MAX_LEN)
+                                                         : 0u;
+                        uint32_t        idx        = stretch_match_count + nout;
+                        while (idx > stretch_match_count && out_cur[idx - 1u] >= tail_start) {
+                            --idx;
+                            {
+                                const uint32_t avail = blk->next_block_end - out_cur[idx];
+                                if (out_len[idx] > avail) {
+                                    out_len[idx] = avail;
+                                }
+                            }
+                        }
+                    }
+                    q_slice = zstd_run_parser_slice(ws,
+                                                    pipe,
+                                                    blk->parsed_pos,
+                                                    cur,
+                                                    s,
+                                                    blk->next_block_end,
+                                                    stretch_match_count);
                     stretch_match_count += nout;
-                    blk->parsed_pos      = cur;
+                    blk->parsed_pos      = q_slice;
+                    if (q_slice > cur) {
+                        const uint32_t ins_end = (q_slice < runner->limit) ? q_slice : runner->limit;
+                        if (cur < ins_end) {
+                            bulatlz_mf_skip_insert(runner, &cur, ins_end);
+                        }
+                    }
                 } else {
                     const uint32_t slice_end = stretch_limit;
                     bulatlz_write_opt_parser_sentinels(matches_base + stretch_match_count, 0u);
-                    zstd_run_parser_slice(ws, pipe, blk->parsed_pos, slice_end, s, stretch_match_count);
-                    blk->parsed_pos = slice_end;
+                    blk->parsed_pos = zstd_run_parser_slice(ws,
+                                                            pipe,
+                                                            blk->parsed_pos,
+                                                            slice_end,
+                                                            s,
+                                                            blk->next_block_end,
+                                                            stretch_match_count);
                 }
             }
 

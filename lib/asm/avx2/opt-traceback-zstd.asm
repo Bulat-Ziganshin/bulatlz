@@ -9,7 +9,7 @@
 ; Exported symbol:
 ;   bulatlz_asm_traceback_zstd_avx2
 ;
-; Algorithm (bit-exact with C bulatlz_traceback_opt_parser_zstd_block()):
+; Algorithm (bit-exact with C bulatlz_traceback_opt_parser_zstd_block_ex()):
 ;   - Uses a single scratch YMM register (m0 in standalone wrapper -> 0 XMM
 ;     callee-saved spills on Win64; factored into TRACEBACK_ZSTD_CORE <ymm>
 ;     so Pass 3 can later invoke it without clobbering m4..m11).
@@ -18,6 +18,10 @@
 ;     best_flags[] (LIT_FROM_M) and the 32-byte readable guard prefix before
 ;     best_flags[0]. All-literal blocks exit immediately without touching match
 ;     arrays or out_seqs.
+;   - Supports optional sorted side-band long_matches[] (len > 34) via a single
+;     `cmp r0d, [rsp + 28]; je %%long_match` check before decoding each match
+;     (avoiding any OOB best_flags[cur] read when a final long match crosses
+;     past 4096 positions, and skipping first_match/short_dist scans on long matches).
 ;   - Main loop executes exactly 1 iteration per chosen match (zero pending-match
 ;     state, zero in_lit branch):
 ;       * O(1) jump to candidate group via idx = first_match[cur].
@@ -47,7 +51,7 @@ INIT_YMM avx2
 ;
 ; Expects:
 ;   r0             = ctx (TracebackZstdCtx*)
-;   [rsp + 0..31]  = 32-byte local scratch frame
+;   [rsp + 0..47]  = 48-byte local scratch frame
 ;   %1             = single scratch YMM register (m0 standalone / m14 in Pass 3)
 ;
 ; Register map inside main loop (15 GPRs: r0..r14):
@@ -59,20 +63,23 @@ INIT_YMM avx2
 ;   r5  = blk_pos (const uint32_t*)
 ;   r6  = blk_len (const uint32_t*)
 ;   r7  = prices (const OptParserZstdPrices*, of_prices_lz[0..63] at +0)
-;   r8  = len (match length in [3..34])
-;   r9  = idx (current index into blk_cur/blk_pos/blk_len)
-;   r10 = abs_pos (block_start + cur) / scratch in short_dist check
+;   r8  = len (match length in [3..34] for short matches, or > 34 for long matches)
+;   r9  = idx (current index into blk_cur/blk_pos/blk_len) / long_ptr in %%long_match
+;   r10 = abs_pos (block_start + cur) / scratch in short_dist check / long end_rel
 ;   r11 = best_price (initialized to 0x10000 > max uint16_t)
 ;   r12 = best_dist
 ;   r13 = dist (in scan) / lit_len (in literal skip) / sv (in short_dist)
 ;   r14 = scratch (lz / price / slen / lit_tmp)
 ;
-; Local stack frame (`-32`):
+; Local stack frame (`-48`):
 ;   [rsp +  0] = ctx (TracebackZstdCtx*)
 ;   [rsp +  8] = short_dist (const uint32_t*, may be NULL)
 ;   [rsp + 16] = block_start (uint32_t)
 ;   [rsp + 20] = lits (uint32_t, initialized to block_len, -= len per match)
 ;   [rsp + 24] = nseq (uint32_t, incremented once per match)
+;   [rsp + 28] = next_long_end (uint32_t, 0 when no remaining long matches)
+;   [rsp + 32] = long_ptr (const OptZstdLongMatch*, current last long match)
+;   [rsp + 40] = long_base (const OptZstdLongMatch*, &long_matches[0])
 ; =============================================================================
 %macro TRACEBACK_ZSTD_CORE 1
     mov     r8d, dword [r0 + TracebackZstdCtx.block_len]
@@ -93,6 +100,22 @@ INIT_YMM avx2
     mov     dword [rsp + 16], r9d                       ; block_start
     mov     dword [rsp + 20], r8d                       ; lits = block_len
     mov     dword [rsp + 24], 0                         ; nseq = 0
+
+    mov     r9d, dword [r0 + TracebackZstdCtx.num_long_matches]
+    test    r9d, r9d
+    jz      %%no_long_matches
+    mov     r10, [r0 + TracebackZstdCtx.long_matches]
+    mov     [rsp + 40], r10                             ; long_base = &long_matches[0]
+    dec     r9d                                         ; last = num_long_matches - 1
+    lea     r11d, [r9 + r9*2]                           ; last * 3 (zero-extended)
+    lea     r10,  [r10 + r11*4]                         ; long_ptr = &long_matches[last]
+    mov     [rsp + 32], r10
+    mov     r11d, dword [r10 + OptZstdLongMatch.end_rel]
+    mov     dword [rsp + 28], r11d                      ; next_long_end = long_matches[last].end_rel
+    jmp     %%long_init_done
+%%no_long_matches:
+    mov     dword [rsp + 28], 0                         ; sentinel 0 (never matches cur > 0)
+%%long_init_done:
 
     mov     r9d, dword [r0 + TracebackZstdCtx.end_in_lit]
     mov     r0d, r8d                                    ; r0 = cur = block_len (zero-extended)
@@ -126,10 +149,14 @@ ALIGN 16
     mov     dword [r14 + TracebackZstdCtx.out_last_lits], r13d
     test    r0, r0
     jz      %%all_literals
-    movzx   r8d, byte [r2 + r0]                         ; prime best_flags[cur] for first match
+    cmp     r0d, dword [rsp + 28]                       ; final match is a long match?
+    je      %%long_match                                ; must precede best_flags[cur] read (cur may > 4096)
+    movzx   r8d, byte [r2 + r0]                         ; prime best_flags[cur] for first short match
 
 ALIGN 32
 %%match_loop:
+    cmp     r0d, dword [rsp + 28]                       ; long match ending at cur?
+    je      %%long_match
     ; 1. Decode match length from primed best_flags[cur] in r8d: len = (r8d & 31) + 3
     and     r8d, 31
     sub     r0, 3                                       ; parallel with `and r8d, 31`
@@ -180,6 +207,7 @@ ALIGN 32
     cmovb   r12d, r13d                                  ; best_dist = sdist
 %%short_done:
 
+%%write_seq:
     ; 4. Write match_len (+4) and offset (+8) into *seq_ptr
     mov     dword [r1 + 4], r8d                         ; seq->match_len = len
     mov     dword [r1 + 8], r12d                        ; seq->offset    = best_dist
@@ -268,7 +296,25 @@ ALIGN 16
     inc       r14d
     sub       r0, r14
     jmp       %%lit_done
+
+ALIGN 16
+%%long_match:
+    mov     r9,   [rsp + 32]                            ; long_ptr = &long_matches[w]
+    mov     r8d,  dword [r9 + OptZstdLongMatch.len]     ; len (> 34, zero-extended)
+    mov     r12d, dword [r9 + OptZstdLongMatch.dist]    ; best_dist (>= 1)
+    sub     r0,   r8                                    ; cur -= len (match start p - stretch_start)
+    sub     dword [rsp + 20], r8d                       ; lits -= len
+    cmp     r9,   [rsp + 40]                            ; long_ptr == long_base (index 0)?
+    je      %%long_exhausted
+    sub     r9,   OptZstdLongMatch_size                 ; long_ptr -= 12
+    mov     [rsp + 32], r9
+    mov     r10d, dword [r9 + OptZstdLongMatch.end_rel]
+    mov     dword [rsp + 28], r10d                      ; next_long_end = long_matches[w - 1].end_rel
+    jmp     %%write_seq
+%%long_exhausted:
+    mov     dword [rsp + 28], 0                         ; no more long matches
+    jmp     %%write_seq
 %endmacro
 
-cglobal traceback_zstd, 1, 15, 1, -32, ctx
+cglobal traceback_zstd, 1, 15, 1, -48, ctx
     TRACEBACK_ZSTD_CORE m0

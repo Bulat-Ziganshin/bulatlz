@@ -20,7 +20,8 @@
 ;   - Consumes Pass 2 SoA match planes directly via a single OUT_STRIDE-strided
 ;     base pointer (cur +0, pos +OUT_STRIDE, len +2*OUT_STRIDE) with zero
 ;     intermediate Fill buffer and zero repacking.
-;   - Processes K matches inline per position: clamps len > 34 to 34, masks out
+;   - Processes K matches inline per position: branches to cold .long_match_* on
+;     len > 34 (greedy longest-match jump recorded in long_matches[]), masks out
 ;     matches from subsequent positions branchlessly (len -> 0 -> inv_m[0]),
 ;     and advances match_idx to the first match of the next position.
 ;   - Rare >K matches on a single position branch to cold .slow_* loop.
@@ -44,11 +45,21 @@
 SECTION_RODATA 32
 
 ALIGN 32
-w_even:     times 8 dw 32, 0
-w_odd:      times 8 dw 0, 32
-inf_mask:   times 8 dd 0x1FFFFFFF
-inf_tail:   times 8 dd 0xFFFFFFFF
-c_max_len:  dd OPT_ZSTD_MAX_LEN
+w_even:      times 8 dw 32, 0
+w_odd:       times 8 dw 0, 32
+inf_mask:    times 8 dd 0x1FFFFFFF
+inf_tail:    times 8 dd 0xFFFFFFFF
+dp_m0_reset: dd OPT_ZSTD_INF_STATE, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF
+             dd 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF
+ml_code_small_lut:
+    db  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+    db 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    db 32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37
+    db 38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39
+    db 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40
+    db 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41
+    db 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42
+    db 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42
 
 SECTION .text
 
@@ -147,20 +158,20 @@ INIT_YMM avx2
 %endif
 %endmacro
 
-; Single inline match slot %1 (0 .. K-1):
+; Single inline match slot %1 (0 .. K-1), parity %2 (0 for even/tail, 1 for odd):
 ;   - Reads cur/pos/len from [r7 + r1*4 + {0, OUT_STRIDE, 2*OUT_STRIDE} + %1*4].
-;   - Clamps len to 34; forces len = 0 when cur >= pos_p1 (future/sentinel).
+;   - Forces len = 0 when cur >= pos_p1 (future/sentinel); jumps to .long_match_%2 when len > 34.
 ;   - Advances r2 via `adc r2, 0` when cur == cur_pos.
 ;   - Computes reversed Zstd offset index `lz = lzcnt64((uint64_t)dist + 3)` in [31..61].
 ;   - Updates d16_0 (m12) and d16_1 (m13) via vpor (slot 0) or vpor + vpminuw (slots >= 1).
-%macro OPT_ZSTD_MATCH_SLOT 1
+%macro OPT_ZSTD_MATCH_SLOT 2
     mov     r3d, dword [r7 + r1*4 + (%1)*4]                       ; out_cur[idx + i]
     mov     r4d, dword [r7 + r1*4 + 2*OUT_STRIDE + (%1)*4]        ; out_len[idx + i]
     cmp     r3d, r0d                                              ; CF=1 <=> out_cur == cur_pos
     cmovae  r4d, r9d                                              ; mask future/sentinel match -> len = 0 (keeps CF)
     adc     r2, 0                                                 ; advance next_idx if match belongs to cur_pos
     cmp     r4d, OPT_ZSTD_MAX_LEN
-    cmova   r4d, dword [rel c_max_len]                            ; clamp len <= 34 (branchless)
+    ja      .long_match_%2                                        ; len > 34 -> greedy long-match jump
     shl     r4d, 5                                                ; len * 32 -> byte offset into inv_m
 
     sub     r3d, dword [r7 + r1*4 + OUT_STRIDE + (%1)*4]          ; dist = out_cur - out_match (>= 1), zero-extends r3
@@ -191,9 +202,14 @@ INIT_YMM avx2
 %macro OPT_ZSTD_DP_STEP 10
     mov     word [r10 + r0*2], r1w                  ; first_match[cur_pos - pos_start] = (uint16_t)match_idx
     mov     r2, r1                                  ; next_idx = match_idx
+%if (%7) == 32
+    %assign _lm_parity 0
+%else
+    %assign _lm_parity 1
+%endif
 %assign _slot 0
 %rep %2
-    OPT_ZSTD_MATCH_SLOT _slot
+    OPT_ZSTD_MATCH_SLOT _slot, _lm_parity
     %assign _slot _slot + 1
 %endrep
     cmp     dword [r7 + r1*4 + (%2)*4], r0d         ; >K matches at cur_pos?
@@ -274,14 +290,16 @@ INIT_YMM avx2
 %endmacro
 
 ; Cold overflow loop for positions with >K matches (r2 starts at r1 + K).
-%macro OPT_ZSTD_SLOW_EXTRA 1
+;   %1 = label suffix (0, 1, t)
+;   %2 = parity (0 for even/tail, 1 for odd)
+%macro OPT_ZSTD_SLOW_EXTRA 2
 ALIGN 16
 .slow_%1:
 %%slp:
     mov     r3d, dword [r7 + r2*4]                       ; out_cur[r2] (== cur_pos)
     mov     r4d, dword [r7 + r2*4 + 2*OUT_STRIDE]        ; out_len[r2]
     cmp     r4d, OPT_ZSTD_MAX_LEN
-    cmova   r4d, dword [rel c_max_len]                   ; clamp len <= 34
+    ja      .long_match_%2                               ; len > 34 -> greedy long-match jump
     shl     r4d, 5                                       ; len * 32
 
     sub     r3d, dword [r7 + r2*4 + OUT_STRIDE]          ; dist = out_cur - out_match (>= 1), zero-extends r3
@@ -498,6 +516,8 @@ ALIGN 32
     mov     dword [r4 + OptParserZstdCtx.dp_L],      r5d
     mov     dword [r4 + OptParserZstdCtx.litlen],    r6d
     mov     dword [r4 + OptParserZstdCtx.match_idx], r1d
+    mov     r3d, dword [r4 + OptParserZstdCtx.pos_end]
+    mov     dword [r4 + OptParserZstdCtx.pos_cur],   r3d
 
     ; Return exact block-end cost (free trailing literals):
     ;   cost_base + min(dp_M_cur >> 5, (dp_L - ll_prices[litlen]) >> 5)
@@ -511,6 +531,8 @@ ALIGN 32
     RET
 
 .empty:
+    mov     r2d, dword [r0 + OptParserZstdCtx.pos_start]
+    mov     dword [r0 + OptParserZstdCtx.pos_cur], r2d
     mov     r2d, dword [r0 + OptParserZstdCtx.dp_M_cur]
     mov     r3d, dword [r0 + OptParserZstdCtx.dp_L]
     mov     r4d, dword [r0 + OptParserZstdCtx.litlen]
@@ -524,9 +546,178 @@ ALIGN 32
     add     rax, qword [r0 + OptParserZstdCtx.cost_base]
     RET
 
-    OPT_ZSTD_SLOW_EXTRA 0
-    OPT_ZSTD_SLOW_EXTRA 1
-    OPT_ZSTD_SLOW_EXTRA t
+    OPT_ZSTD_SLOW_EXTRA 0, 0
+    OPT_ZSTD_SLOW_EXTRA 1, 1
+    OPT_ZSTD_SLOW_EXTRA t, 0
+
+; Cold greedy long-match handler (len > 34):
+;   Entry invariants:
+;     r0 = p + 1 (zero-extended), r1 = first match_idx of group p,
+;     r5d = dp_L[p], r7 = matches, r8 = prices, r9 = 0,
+;     r10..r14 = live base pointers (preserved),
+;     [rsp + 32] (parity 0) or [rsp + 36] (parity 1) = dp_M_raw[p].
+ALIGN 16
+.long_match_0:
+    mov     r4d, dword [rsp + 32]                   ; dp_M_raw[p] (even / tail step)
+    jmp     .long_match_common
+
+ALIGN 16
+.long_match_1:
+    mov     r4d, dword [rsp + 36]                   ; dp_M_raw[p] (odd step)
+
+.long_match_common:
+    ; 1. Resolve entry at p = r0 - 1, write best_flags[p], fold v_base into ctx->cost_base.
+    mov     r3d, r4d
+    and     r3d, -32                                ; dp_M_cost[p]
+    and     r4d, 31                                 ; (best_match_len_into[p] - 3), bits 0..4
+    add     r3d, dword [r8 + OptParserZstdPrices.ll_prices + 0] ; base_M = dp_M_cost + ll[0]
+    cmp     r5d, r3d                                ; CF=1 <=> dp_L < base_M (MATCH_FROM_L)
+    cmovb   r3d, r5d                                ; r3d = v_base = min(base_M, dp_L)
+    sbb     r2d, r2d                                ; -1 if MATCH_FROM_L else 0
+    and     r2d, 32                                 ; bit 5 = MATCH_FROM_L
+    or      r4d, r2d                                ; best_flags[p] = (len - 3) | (MATCH_FROM_L << 5)
+    mov     byte [r12 + r0], r4b                    ; store best_flags[p - pos_start]
+    shr     r3d, 5                                  ; v_base >> 5 (zero-extended into r3)
+    mov     r2,  [rsp + 0]                          ; ctx
+    add     qword [r2 + OptParserZstdCtx.cost_base], r3
+
+    ; 2. Scan all matches at p (out_cur[r1] < r0d), clamping cand_len <= block_end - p.
+    ;    Pick longest clamped match; break ties by strictly smaller of_prices_lz[lz].
+    mov     r3d, dword [r2 + OptParserZstdCtx.block_end]
+    lea     r4d, [r0 - 1]                           ; p = r0d - 1
+    sub     r3d, r4d                                ; max_len_rem = block_end - p (>= 35)
+    mov     dword [rsp + 32], r3d                   ; [rsp + 32] = max_len_rem
+    mov     dword [rsp + 36], 0x10000               ; [rsp + 36] = best_of_price (> max uint16_t)
+    xor     r5d, r5d                                ; r5d = best_len
+    xor     r6d, r6d                                ; r6d = best_dist
+
+.lm_scan:
+    mov     r4d, dword [r7 + r1*4 + 2*OUT_STRIDE]   ; cand_len = out_len[r1]
+    cmp     r4d, dword [rsp + 32]                   ; cand_len > max_len_rem?
+    cmova   r4d, dword [rsp + 32]                   ; clamp cand_len <= block_end - p
+    cmp     r4d, r5d                                ; cand_len < best_len?
+    jb      .lm_next
+    mov     r3d, dword [r7 + r1*4]                  ; out_cur[r1] (== p)
+    sub     r3d, dword [r7 + r1*4 + OUT_STRIDE]     ; cand_dist = p - out_match[r1] (>= 1, zero-ext)
+    lea     r2,  [r3 + 3]                           ; off_base = (uint64_t)cand_dist + 3
+    lzcnt   r2,  r2                                 ; lz in [31..61]
+    movzx   r2d, word [r8 + r2*2]                   ; cand_of_price = of_prices_lz[lz]
+    cmp     r4d, r5d                                ; strictly longer?
+    ja      .lm_take
+    cmp     r2d, dword [rsp + 36]                   ; equal length: strictly cheaper offset?
+    jae     .lm_next
+.lm_take:
+    mov     r5d, r4d                                ; best_len = cand_len
+    mov     r6d, r3d                                ; best_dist = cand_dist
+    mov     dword [rsp + 36], r2d                   ; best_of_price = cand_of_price
+.lm_next:
+    inc     r1
+    cmp     dword [r7 + r1*4], r0d                  ; more matches at p?
+    jb      .lm_scan
+
+    ; 3. Compute RFC 8878 ml_code(best_len) and fold (ml_price + best_of_price) into cost_base.
+    lea     r3d, [r5 - 3]                           ; ml_base = best_len - 3 (>= 32)
+    cmp     r3d, 128
+    jae     .lm_ml_big
+    lea     r4,  [rel ml_code_small_lut]
+    movzx   r3d, byte [r4 + r3]                     ; ml_code in [32..42]
+    jmp     .lm_ml_ready
+.lm_ml_big:
+    lzcnt   r3d, r3d                                ; clz32(ml_base) in [0..24]
+    mov     r4d, 67
+    sub     r4d, r3d                                ; code = (31 - clz) + 36 = 67 - clz
+    mov     r3d, OPT_ZSTD_NUM_ML_CODES - 1          ; 52
+    cmp     r4d, r3d
+    cmovb   r3d, r4d                                ; min(code, 52)
+.lm_ml_ready:
+    movzx   r3d, word [r8 + r3*2 + OptParserZstdPrices.ml_code_prices]
+    add     r3d, dword [rsp + 36]                   ; ml_price + best_of_price (zero-ext)
+    mov     r2,  [rsp + 0]                          ; ctx
+    add     qword [r2 + OptParserZstdCtx.cost_base], r3
+
+    ; 4. Record {end_rel = q - stretch_start, len = best_len, dist = best_dist} in long_matches[].
+    lea     r3d, [r0 + r5 - 1]                      ; q = p + best_len (zero-ext in r3)
+    mov     r4d, dword [r2 + OptParserZstdCtx.long_match_count] ; cnt (0..117)
+    lea     r0d, [r4 + 1]
+    mov     dword [r2 + OptParserZstdCtx.long_match_count], r0d
+    lea     r4d, [r4 + r4*2]                        ; cnt * 3
+    mov     r0,  [r2 + OptParserZstdCtx.long_matches]
+    lea     r4,  [r0 + r4*4]                        ; &long_matches[cnt]
+    mov     r0d, r3d
+    sub     r0d, dword [r2 + OptParserZstdCtx.stretch_start] ; end_rel = q - stretch_start
+    mov     dword [r4 + OptZstdLongMatch.end_rel], r0d
+    mov     dword [r4 + OptZstdLongMatch.len],     r5d
+    mov     dword [r4 + OptZstdLongMatch.dist],    r6d
+
+    ; 5. Advance match_idx (r1) to first entry with out_cur >= q (bounded by UINT32_MAX sentinel).
+    cmp     dword [r7 + r1*4], r3d
+    jae     .lm_skip_done
+.lm_skip_matches:
+    inc     r1
+    cmp     dword [r7 + r1*4], r3d
+    jb      .lm_skip_matches
+.lm_skip_done:
+
+    ; 6. Reset DP window at q and branch on q >= pos_end vs q < pos_end.
+    lea     r0,  [r3 + 1]                           ; r0 = q + 1 (64-bit, matches total_end_p1)
+    vmovdqa m0,  [rel dp_m0_reset]                  ; [OPT_ZSTD_INF_STATE, INF32, ..., INF32]
+    vmovdqa m1,  m11                                ; all 0xFFFFFFFF
+    vmovdqa m2,  m11
+    vmovdqa m3,  m11
+    cmp     r0,  [rsp + 8]                          ; q + 1 >= pos_end + 1  <=>  q >= pos_end?
+    jae     .long_match_exit
+
+%if (%3) != 0
+    ; 7. Warm up ht3 on trailing min(best_len, 64) positions: [max(p, q - 64) .. q),
+    ;    then re-prime +2 lookahead hashes for q (even) and q + 1 (odd).
+    ;    Safe because q < pos_end <= logical_end - 5 (reads up to src[q + 4]).
+    mov     r2d, OPT_ZSTD_HT3_SKIP_WARMUP           ; 64
+    cmp     r5d, r2d
+    cmova   r5d, r2d                                ; wlen = min(best_len, 64) in [35..64]
+    mov     r2d, r0d                                ; q + 1
+    sub     r2d, r5d                                ; w_p1 = max(p, q - 64) + 1 (zero-ext, < r0)
+    mov     r6d, dword [rsp + 44]                   ; ht3_shift = 32 - ht3_bits in [8..31]
+.lm_ht3_warmup:
+    mov     r4d, dword [r11 + r2]                   ; cur4 = src[w .. w + 3] (r11 = src - 1)
+    imul    r5d, r4d, HASH3_K32                     ; ZSTD_hash3(src[w .. w + 2])
+    shrx    r5d, r5d, r6d                           ; h = hash >> ht3_shift
+    mov     dword [r13 + r5*8],     r2d             ; ht3[h].pos_p1 = w + 1
+    mov     dword [r13 + r5*8 + 4], r4d             ; ht3[h].data4  = cur4
+    inc     r2d
+    cmp     r2d, r0d                                ; w_p1 < q + 1?
+    jb      .lm_ht3_warmup
+
+    imul    r4d, dword [r11 + r0],     HASH3_K32    ; src[q .. q + 3]
+    shrx    r4d, r4d, r6d
+    prefetcht0 [r13 + r4*8]
+    mov     dword [rsp + 48], r4d                   ; h_even = h(q)
+    imul    r4d, dword [r11 + r0 + 1], HASH3_K32    ; src[q + 1 .. q + 4]
+    shrx    r4d, r4d, r6d
+    prefetcht0 [r13 + r4*8]
+    mov     dword [rsp + 52], r4d                   ; h_odd = h(q + 1)
+%endif
+
+    mov     dword [rsp + 32], 0                     ; dp_M_even = dp_M[q] = 0
+    mov     dword [rsp + 36], OPT_ZSTD_INF_STATE    ; dp_M_odd  = dp_M[q + 1] = INF
+    mov     r5d, OPT_ZSTD_INF_STATE                 ; dp_L = INF
+    xor     r6d, r6d                                ; litlen = 0
+    jmp     .chunk_loop
+
+ALIGN 16
+.long_match_exit:
+    mov     r4, [rsp + 0]                           ; ctx
+    vmovdqu [r4 + OptParserZstdCtx.dp + 0],  m0
+    vmovdqu [r4 + OptParserZstdCtx.dp + 32], m1
+    vmovdqu [r4 + OptParserZstdCtx.dp + 64], m2
+    vmovdqu [r4 + OptParserZstdCtx.dp + 96], m3
+    mov     dword [r4 + OptParserZstdCtx.dp_M_cur],  0
+    mov     dword [r4 + OptParserZstdCtx.dp_M_p1],   OPT_ZSTD_INF_STATE
+    mov     dword [r4 + OptParserZstdCtx.dp_L],      OPT_ZSTD_INF_STATE
+    mov     dword [r4 + OptParserZstdCtx.litlen],    0
+    mov     dword [r4 + OptParserZstdCtx.match_idx], r1d
+    mov     dword [r4 + OptParserZstdCtx.pos_cur],   r3d ; q (>= pos_end)
+    mov     rax, qword [r4 + OptParserZstdCtx.cost_base] ; dp_M_cur == 0 <= dp_L - ll[0]
+    RET
 %endmacro
 
 OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k2,    2, 0

@@ -8,7 +8,8 @@
 //   - test_single_thread_streaming       : DEFLATE & Zstd sliding-buffer streaming across all valid (N, W) & ht3_bits {1,10,18},
 //                                          1-chunk & block-aligned 8B-ht3 (avail==3 shift) bit-exact parity, tiny/1-byte chunks
 //                                          (incl. ov==0 chain & parity), stdin 0-byte FINISH, empty stream, known vs UNKNOWN size, checksum,
-//                                          dict_size=1 & <M, Zstd stretch-4096 streaming (block_size 1/4096/4097/16384, RAW_BLOCKS, crossing ht3 catch-up)
+//                                          dict_size=1 & <M, Zstd stretch-4096 & long-match (>34 up to 131072) streaming
+//                                          (block_size 1/35/4096/4097/16384/131072, RAW_BLOCKS, M=32/64 & ov=0/128 parity, crossing ht3 catch-up)
 //   - test_forced_aging_and_prefix_shifts: mid-stream shrunk prefix (AVX2 aging W=8/16/32 & DEFLATE/Zstd ht3_bits {1,13/14,18} incl. 3/4B-only
 //                                          data4 preservation), zero prefix, restored larger prefix, and post-aging match retention proof
 //   - test_oneshot_external_prefix       : begin(DEFAULT) + 1x chunk(prefix, src, FINISH) across all valid (N, W) & ht3_bits {1,18},
@@ -455,6 +456,58 @@ void test_single_thread_streaming() {
             p.dict_size = 4096u; p.block_size = 1u; p.hash_bits = 8u;
             const std::vector<uint8_t> s1 = run_sliding_stream(comp, p, small, {1u, 17u, 64u, 178u}, small.size(), false, false);
             verify_decoded_stream(BULATLZ_CODEC_ZSTD, s1.data(), s1.size(), nullptr, 0u, small, true);
+        }
+
+        // Multi-chunk streaming with prefix_size > 0 and long matches (> 34 up to 131072) crossing stretch & block boundaries
+        {
+            std::vector<uint8_t> lpay = make_random(48000u, 0x8355ULL);
+            std::memcpy(lpay.data() + 10000u, lpay.data() + 200u, 5200u);  // crosses 4096 stretch inside chunk
+            std::memcpy(lpay.data() + 16380u, lpay.data() + 200u, 8000u);  // crosses chunk boundary + stretch boundary
+            std::memcpy(lpay.data() + 30000u, lpay.data() + 10000u, 14000u); // references prefix from earlier chunks
+            const std::vector<size_t> lplan = {16384u, 12000u, 9616u, 10000u};
+
+            for (uint32_t N : {3u, 4u, 5u}) {
+                for (uint32_t blk : {35u, 4096u, 4097u, 131072u}) {
+                    if (N == 4u && (blk == 35u || blk == 4097u)) { continue; }
+                    for (uint32_t max_l : {256u, 131072u}) {
+                        bulatlz::Params p = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+                        p.min_match_len   = N;
+                        p.max_match_len   = max_l;
+                        p.dict_size       = 32768u;
+                        p.block_size      = blk;
+                        p.hash_bits       = 11u;
+
+                        const std::vector<uint8_t> sm32 = run_sliding_stream(comp, p, lpay, lplan, lpay.size(), false, false);
+                        verify_decoded_stream(BULATLZ_CODEC_ZSTD, sm32.data(), sm32.size(), nullptr, 0u, lpay, true);
+
+                        // M=64 must match M=32 bit-for-bit across multi-chunk long-match streaming
+                        bulatlz::Params p64 = p;
+                        p64.fast_match_len  = 64u;
+                        const std::vector<uint8_t> sm64 = run_sliding_stream(comp, p64, lpay, lplan, lpay.size(), false, false);
+                        assert(sm64 == sm32);
+
+                        // Zero-overrun multi-chunk streaming with prefix_size > 0 must match padded streaming bit-for-bit
+                        if (blk == 4097u || blk == 131072u) {
+                            std::vector<uint8_t> obuf(bulatlz::compress_bound(p, 16384u));
+                            std::vector<uint8_t> s_ov0;
+                            assert(comp.compress_begin(p, lpay.size(), BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+                            for (size_t off = 0u, k = 0u; k < lplan.size(); ++k) {
+                                const size_t n   = lplan[k];
+                                const size_t pfx = std::min<size_t>(off, p.dict_size);
+                                std::vector<uint8_t> exact(lpay.begin() + static_cast<ptrdiff_t>(off - pfx),
+                                                           lpay.begin() + static_cast<ptrdiff_t>(off + n));
+                                size_t osz = 0u;
+                                assert(comp.compress_chunk(exact.data(), pfx, n, obuf.data(), obuf.size(), osz,
+                                                           (k + 1u == lplan.size()) ? BULATLZ_END_FINISH : BULATLZ_END_CONTINUE)
+                                       == BULATLZ_OK);
+                                s_ov0.insert(s_ov0.end(), obuf.begin(), obuf.begin() + static_cast<ptrdiff_t>(osz));
+                                off += n;
+                            }
+                            assert(s_ov0 == sm32);
+                        }
+                    }
+                }
+            }
         }
     }
 }

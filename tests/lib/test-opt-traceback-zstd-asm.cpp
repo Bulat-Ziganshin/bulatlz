@@ -3,16 +3,16 @@
 //
 // AVX2 Zstd Backward Traceback (Pass 4) NASM kernel verification (--verify):
 // compares `bulatlz_asm_traceback_zstd_avx2()` bit-for-bit against C reference
-// `bulatlz_traceback_opt_parser_zstd_block()`.
+// `bulatlz_traceback_opt_parser_zstd_block_ex()`.
 // Layout:
-//   - test_empty_and_abi_contracts          : ABI layout, OUT_STRIDE/stretch constants, LIT_FROM_M=0x80, guard prefix, sentinel helper, empty block w/ NULL ptrs
+//   - test_empty_and_abi_contracts          : ABI layout (104 B ctx, 12 B long_match), OUT_STRIDE/stretch/long-match constants, guard prefix, sentinel helper, empty block w/ NULL ptrs
 //   - test_all_literal_and_trailing_literals: all-literal blocks (1..1000, incl. NULL match/out ptrs) & trailing lits 0..70
-//   - test_preceding_literal_runs_and_reverse: MATCH_FROM_L runs 0..257 (at pos 0 & mid-block), lit-continuation best_flags[0]=0x80, back-to-back reverse, unused bit-6 noise
-//   - test_match_lengths_and_blk_tie_breaking: len 3..34 boundaries, blk_len filtering, equal-price last-wins tie-break, 0xFFFF price, uint16_t first_match up to 16399 & >32767
+//   - test_preceding_literal_runs_and_reverse: MATCH_FROM_L runs 0..257 (at pos 0 & mid-block), lit-continuation best_flags[0]=0x80 (short & long at rel=0/k), back-to-back reverse, unused bit-6 noise
+//   - test_match_lengths_and_blk_tie_breaking: len 3..34 boundaries, blk_len filtering, equal-price last-wins tie-break, 0xFFFF price, uint16_t first_match up to 16399 & >32767, side-band long_matches (>34 up to 131072, adjacent/118-entry stretch/mixed/MATCH_FROM_L/NULL)
 //   - test_short_dist_tie_breaking_and_null : N=3 short_dist equal/cheaper/too-short/0-Pass2/0x1FFFFFFF cases & N=4/5 NULL short_dist
 //   - test_high_block_start_and_dist_clamp  : block_start near 2 GiB & UINT32_MAX-1, dist >= 0xFFFFFFFD clamping to of_prices_lz[31]
-//   - test_guard_pages_and_toxic_prefix     : hardware NOACCESS/PROT_NONE guard pages (best_flags -32/+1, uint16_t first_match, sentinel, out_seqs) & toxic prefix
-//   - test_random_fuzz_vs_c_ref             : randomized synthetic DP streams & real Pass 3 (k2..k5, s3_k2..k5, local out_offset) vs C reference
+//   - test_guard_pages_and_toxic_prefix     : hardware NOACCESS/PROT_NONE guard pages (best_flags -32/+1, >4096 final long-match no-OOB read, long_matches, uint16_t first_match, sentinel, out_seqs) & toxic prefix
+//   - test_random_fuzz_vs_c_ref             : randomized synthetic DP streams (incl. side-band long_matches) & real Pass 3 (k2..k5, s3_k2..k5, local out_offset, long matches) vs C reference
 
 #include <algorithm>
 #include <cassert>
@@ -129,54 +129,75 @@ struct GuardedFlags {
     uint8_t&       operator[](size_t i) noexcept { return data()[i]; }
 };
 
-struct PlannedMatch { uint32_t lit_len, match_len; };
+struct PlannedMatch { uint32_t lit_len, match_len; uint32_t long_dist = 0u; };
 
 static bulatlz_traceback_zstd_ctx make_tb_ctx(const uint8_t* flags, const uint16_t* fm,
                                               const uint32_t* blk_cur, const uint32_t* blk_pos,
                                               const uint32_t* blk_len, const uint32_t* sd,
                                               const bulatlz_opt_parser_zstd_prices* prices,
                                               bzs_sequence* out_seqs, uint32_t block_start,
-                                              uint32_t block_len, uint32_t end_in_lit) noexcept {
+                                              uint32_t block_len, uint32_t end_in_lit,
+                                              const bulatlz_opt_zstd_long_match* long_matches = nullptr,
+                                              uint32_t num_long_matches = 0u) noexcept {
     bulatlz_traceback_zstd_ctx tb{};
     tb.best_flags = flags; tb.first_match = fm;
     tb.blk_cur = blk_cur; tb.blk_pos = blk_pos; tb.blk_len = blk_len;
     tb.short_dist = sd; tb.prices = prices; tb.out_seqs = out_seqs;
     tb.block_start = block_start; tb.block_len = block_len; tb.end_in_lit = end_in_lit;
     tb.out_num_seqs = 0xBAD00001u; tb.out_last_lits = 0xBAD00002u; tb.out_literals = 0xBAD00003u;
+    tb.long_matches = long_matches; tb.num_long_matches = num_long_matches;
     return tb;
 }
 
-// Encodes an exact valid Zstd 2-state DP path into `flags[0..block_len]` (optionally with bit-6 noise).
+// Encodes an exact valid Zstd 2-state DP path into `flags[0..flags_limit]` (optionally with bit-6 noise
+// and side-band `long_matches[]` for match_len > 34; interior/end bytes of long matches are poisoned).
 static uint32_t encode_dp_path(const std::vector<PlannedMatch>& plan,
                                uint32_t tail_lits,
                                GuardedFlags& flags,
-                               uint8_t bit6_mask = 0u) {
+                               uint8_t bit6_mask = 0u,
+                               std::vector<bulatlz_opt_zstd_long_match>* out_long = nullptr) {
+    if (out_long != nullptr) { out_long->clear(); }
     uint32_t total = tail_lits;
     for (const PlannedMatch& pm : plan) {
-        assert(pm.match_len >= BULATLZ_OPT_ZSTD_MIN_LEN && pm.match_len <= BULATLZ_OPT_ZSTD_MAX_LEN);
+        assert(pm.match_len >= BULATLZ_OPT_ZSTD_MIN_LEN);
+        assert(pm.match_len <= BULATLZ_OPT_ZSTD_MAX_LEN || (out_long != nullptr && pm.long_dist >= 1u));
         total += pm.lit_len + pm.match_len;
     }
-    assert(flags.raw.size() >= BULATLZ_BEST_DP_GUARD_PREFIX + static_cast<size_t>(total) + 1u);
-    std::memset(flags.data(), 0, static_cast<size_t>(total) + 1u);
+    const size_t flag_avail = flags.raw.size() - BULATLZ_BEST_DP_GUARD_PREFIX;
+    std::memset(flags.data(), 0, flag_avail);
 
     uint32_t pos = 0u;
     for (const PlannedMatch& pm : plan) {
         if (pm.lit_len > 0u) {
+            assert(pos < flag_avail);
             flags[pos] = static_cast<uint8_t>(flags[pos] | BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M);
             pos += pm.lit_len;
+            assert(pos < flag_avail);
             flags[pos] = static_cast<uint8_t>(flags[pos] | BULATLZ_OPT_ZSTD_FLAG_MATCH_FROM_L);
         }
+        const uint32_t mstart = pos;
         pos += pm.match_len;
-        flags[pos] = static_cast<uint8_t>(
-            (flags[pos] & ~BULATLZ_OPT_ZSTD_FLAG_LEN_MASK) | ((pm.match_len - BULATLZ_OPT_ZSTD_MIN_LEN) & 31u));
+        if (pm.match_len > BULATLZ_OPT_ZSTD_MAX_LEN) {
+            // Poison interior & end_rel bytes when in-bounds to prove traceback skips best_flags on long matches
+            const uint32_t p_end = std::min<uint32_t>(pos, static_cast<uint32_t>(flag_avail - 1u));
+            for (uint32_t k = mstart + 1u; k <= p_end; ++k) { flags[k] = 0xFFu; }
+            out_long->push_back(bulatlz_opt_zstd_long_match{pos, pm.match_len, pm.long_dist});
+            if (pos < flag_avail) { flags[pos] = 0u; } // clean base for any immediately following lit/match
+        } else {
+            assert(pos < flag_avail);
+            flags[pos] = static_cast<uint8_t>(
+                (flags[pos] & ~BULATLZ_OPT_ZSTD_FLAG_LEN_MASK) | ((pm.match_len - BULATLZ_OPT_ZSTD_MIN_LEN) & 31u));
+        }
     }
     if (tail_lits > 0u) {
+        assert(pos < flag_avail);
         flags[pos] = static_cast<uint8_t>(flags[pos] | BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M);
         pos += tail_lits;
     }
     assert(pos == total);
     if (bit6_mask != 0u) {
-        for (uint32_t i = 0u; i <= total; ++i) {
+        const uint32_t lim = std::min<uint32_t>(total, static_cast<uint32_t>(flag_avail - 1u));
+        for (uint32_t i = 0u; i <= lim; ++i) {
             if (((i * 7u + 3u) & 1u) != 0u) {
                 flags[i] = static_cast<uint8_t>(flags[i] | (bit6_mask & 0x40u));
             }
@@ -193,17 +214,20 @@ static void compare_vs_c_ref(const char* label,
                              const bulatlz_opt_parser_zstd_prices& prices,
                              uint32_t block_start,
                              uint32_t block_len,
-                             uint32_t end_in_lit_val) {
+                             uint32_t end_in_lit_val,
+                             const bulatlz_opt_zstd_long_match* long_matches = nullptr,
+                             uint32_t num_long_matches = 0u) {
     assert(ml.cur.size() > ml.count() && ml.cur[ml.count()] == std::numeric_limits<uint32_t>::max());
 
     SeqBuf ref_seqs;
     uint32_t ref_last_lits = 0xDEADBEEFu;
     uint64_t ref_lits = 100u;
     uint64_t ref_mats = 200u;
-    const bool ref_ok = bulatlz_traceback_opt_parser_zstd_block(
+    const bool ref_ok = bulatlz_traceback_opt_parser_zstd_block_ex(
         best_flags, block_start, block_len, end_in_lit_val != 0u,
         ml.cur.data(), ml.pos.empty() ? nullptr : ml.pos.data(), ml.len.empty() ? nullptr : ml.len.data(),
-        ml.count(), short_dist, &prices, &ref_seqs.buf, &ref_last_lits, &ref_lits, &ref_mats);
+        ml.count(), short_dist, &prices, long_matches, num_long_matches,
+        &ref_seqs.buf, &ref_last_lits, &ref_lits, &ref_mats);
     assert(ref_ok);
     (void)ref_ok;
     ref_lits -= 100u;
@@ -216,7 +240,8 @@ static void compare_vs_c_ref(const char* label,
     bulatlz_traceback_zstd_ctx tb = make_tb_ctx(
         best_flags, first_match, ml.cur.data(),
         ml.pos.empty() ? nullptr : ml.pos.data(), ml.len.empty() ? nullptr : ml.len.data(),
-        short_dist, &prices, asm_seqs.data(), block_start, block_len, end_in_lit_val);
+        short_dist, &prices, asm_seqs.data(), block_start, block_len, end_in_lit_val,
+        long_matches, num_long_matches);
 
     const uint32_t ret = call_traceback_checked(&tb);
     bool ok = (ret == ref_seqs.buf.size)
@@ -322,8 +347,13 @@ static void test_empty_and_abi_contracts() {
     assert(BULATLZ_OUT_STRIDE_U32 == 16400u);
     assert(BULATLZ_OPT_ZSTD_STRETCH_POS == 4096u);
     assert(BULATLZ_OPT_ZSTD_STRETCH_FLAG_CAP == 4131u);
+    assert(BULATLZ_OPT_ZSTD_LONG_MATCH_CAP == 128u);
     assert(BULATLZ_STRETCH_MATCH_FLUSH_LIMIT == 12552u);
-    assert(sizeof(bulatlz_traceback_zstd_ctx) == 88u);
+    assert(sizeof(bulatlz_opt_zstd_long_match) == 12u);
+    assert(offsetof(bulatlz_opt_zstd_long_match, end_rel) == 0u);
+    assert(offsetof(bulatlz_opt_zstd_long_match, len) == 4u);
+    assert(offsetof(bulatlz_opt_zstd_long_match, dist) == 8u);
+    assert(sizeof(bulatlz_traceback_zstd_ctx) == 104u);
     assert(sizeof(bzs_sequence) == 12u);
     assert(offsetof(bzs_sequence, lit_len) == 0u);
     assert(offsetof(bzs_sequence, match_len) == 4u);
@@ -490,7 +520,7 @@ static void test_preceding_literal_runs_and_reverse() {
     }
 
     // 3d. Stretch literal-continuation contract: patched best_flags[0] = 0x80 (LIT_FROM_M=1, MATCH_FROM_L=0)
-    //     handles immediate match at pos 0 (lit_len=0), match at pos k>=1 (lit_len=k), and all-literal stretch.
+    //     handles immediate short or long match at pos 0 (lit_len=0), and match at pos k>=1 (lit_len=k).
     for (uint32_t k : {0u, 1u, 31u, 32u, 33u}) {
         const uint32_t bstart = 4096u;
         const std::vector<PlannedMatch> plan = {{k, 6u}};
@@ -509,6 +539,23 @@ static void test_preceding_literal_runs_and_reverse() {
         bulatlz_traceback_zstd_ctx tb = make_tb_ctx(
             flags.data(), fm.data(), ml.cur.data(), ml.pos.data(), ml.len.data(), nullptr, &prices, out, bstart, blen, 0u);
         assert(call_traceback_checked(&tb) == 1u && out[0].lit_len == k && out[0].match_len == 6u && out[0].offset == 24u);
+        ++g_pass;
+
+        // Same stretch_started_in_lit contract with a long match (> 34) at rel = k (incl. rel = 0)
+        const std::vector<PlannedMatch> lplan = {{k, 80u, 777u}};
+        const uint32_t lblen = k + 80u;
+        GuardedFlags lflags(lblen, 0xFFu);
+        std::vector<bulatlz_opt_zstd_long_match> lm;
+        encode_dp_path(lplan, 0u, lflags, 0x40u, &lm);
+        lflags[0] = BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M;
+        MatchList eml;
+        eml.finalize_sentinel();
+        const std::vector<uint16_t> efm = eml.build_first_match(bstart, lblen);
+        std::snprintf(lbl, sizeof(lbl), "lit_cont_long_k=%u", k);
+        compare_vs_c_ref(lbl, lflags.data(), efm.data(), eml, nullptr, prices, bstart, lblen, 0u, lm.data(), 1u);
+        bulatlz_traceback_zstd_ctx ltb = make_tb_ctx(
+            lflags.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out, bstart, lblen, 0u, lm.data(), 1u);
+        assert(call_traceback_checked(&ltb) == 1u && out[0].lit_len == k && out[0].match_len == 80u && out[0].offset == 777u);
         ++g_pass;
     }
 }
@@ -619,6 +666,93 @@ static void test_match_lengths_and_blk_tie_breaking() {
         char lbl[48];
         std::snprintf(lbl, sizeof(lbl), "high_u16_fm_idx=%u", target_idx);
         compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, nullptr, prices, bstart, blen, 0u);
+    }
+
+    // 4d. Side-band long_matches (> 34): single (up to 131072), adjacent (incl. 118-entry max stretch),
+    //     mixed short+long+short_dist, MATCH_FROM_L runs, trailing literals, and NULL long_matches w/ count == 0
+    {
+        const uint32_t bstart = 200000u;
+        // Single long match (35, 36, 128, 4096, 131072) with empty blk_matches (NULL match ptrs in direct call)
+        for (uint32_t mlen : {35u, 36u, 128u, 4096u, 131072u}) {
+            for (uint32_t ll : {0u, 1u, 33u}) {
+                for (uint32_t tail : {0u, 19u}) {
+                    const uint32_t blen = ll + mlen + tail;
+                    GuardedFlags flags(blen, 0xFFu);
+                    std::vector<bulatlz_opt_zstd_long_match> lm;
+                    encode_dp_path({{ll, mlen, 12345u}}, tail, flags, 0x40u, &lm);
+                    MatchList eml; eml.finalize_sentinel();
+                    const std::vector<uint16_t> efm = eml.build_first_match(bstart, (blen <= 4096u) ? blen : 1u);
+                    char lbl[64];
+                    std::snprintf(lbl, sizeof(lbl), "long_single_ml=%u_ll=%u_t=%u", mlen, ll, tail);
+                    compare_vs_c_ref(lbl, flags.data(), efm.data(), eml, nullptr, prices,
+                                     bstart, blen, tail ? 1u : 0u, lm.data(), 1u);
+                    // Pure long-match block must never dereference first_match / blk_* / short_dist / prices
+                    bzs_sequence out[4]{};
+                    bulatlz_traceback_zstd_ctx tb = make_tb_ctx(
+                        flags.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        out, bstart, blen, tail ? 1u : 0u, lm.data(), 1u);
+                    assert(call_traceback_checked(&tb) == 1u && out[0].lit_len == ll
+                           && out[0].match_len == mlen && out[0].offset == 12345u
+                           && tb.out_last_lits == tail && tb.out_literals == ll + tail);
+                    ++g_pass;
+                }
+            }
+        }
+
+        // Maximum 118 adjacent 35-byte disjoint long matches in a 4096 stretch (final end_rel = 4130 > 4096)
+        {
+            std::vector<PlannedMatch> plan;
+            plan.reserve(118u);
+            for (uint32_t i = 0u; i < 118u; ++i) { plan.push_back({0u, 35u, 100u + i * 7u}); }
+            const uint32_t blen = 118u * 35u;
+            GuardedFlags flags(blen, 0xFFu);
+            std::vector<bulatlz_opt_zstd_long_match> lm;
+            assert(encode_dp_path(plan, 0u, flags, 0x40u, &lm) == blen && lm.size() == 118u);
+            MatchList eml; eml.finalize_sentinel();
+            const std::vector<uint16_t> efm(1u, 0u);
+            compare_vs_c_ref("long_118_adjacent", flags.data(), efm.data(), eml, nullptr, prices,
+                             bstart, blen, 0u, lm.data(), static_cast<uint32_t>(lm.size()));
+        }
+
+        // Mixed short (Pass 2 + short_dist) + adjacent & separated long matches + trailing literals
+        {
+            const std::vector<PlannedMatch> plan = {
+                {2u, 3u, 0u},      // pos 2..5 (short_dist)
+                {0u, 50u, 300u},   // pos 5..55 (long immediately after short)
+                {0u, 40u, 900u},   // pos 55..95 (adjacent long->long)
+                {0u, 12u, 0u},     // pos 95..107 (short immediately after long)
+                {35u, 70u, 1500u}, // pos 142..212 (long preceded by 35 lits -> MATCH_FROM_L across 32B scan)
+                {1u, 4u, 0u},      // pos 213..217 (short_dist after long+1 lit)
+                {0u, 35u, 1u},     // pos 217..252 (final long match)
+            };
+            const uint32_t tail = 9u;
+            const uint32_t blen = 252u + tail;
+            GuardedFlags flags(blen, 0xAAu);
+            std::vector<bulatlz_opt_zstd_long_match> lm;
+            assert(encode_dp_path(plan, tail, flags, 0x40u, &lm) == blen && lm.size() == 4u);
+            MatchList ml;
+            ml.push(bstart + 95u, bstart + 95u - 44u, 12u);
+            ml.finalize_sentinel();
+            const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
+            std::vector<uint32_t> sd(blen, 0u);
+            sd[2]   = pack_short_dist(3u, 17u);
+            sd[213] = pack_short_dist(4u, 29u);
+            compare_vs_c_ref("long_mixed_short_lit", flags.data(), fm.data(), ml, sd.data(), prices,
+                             bstart, blen, 1u, lm.data(), static_cast<uint32_t>(lm.size()));
+            // Also verify num_long_matches == 0 ignores non-NULL garbage long_matches pointer
+            GuardedFlags sflags(16u, 0xFFu);
+            encode_dp_path({{2u, 6u}}, 8u, sflags);
+            MatchList sml; sml.push(bstart + 2u, bstart - 8u, 6u); sml.finalize_sentinel();
+            const std::vector<uint16_t> sfm = sml.build_first_match(bstart, 16u);
+            bzs_sequence out[4]{};
+            const auto* fake_ptr = reinterpret_cast<const bulatlz_opt_zstd_long_match*>(static_cast<uintptr_t>(0x1000u));
+            bulatlz_traceback_zstd_ctx tb = make_tb_ctx(
+                sflags.data(), sfm.data(), sml.cur.data(), sml.pos.data(), sml.len.data(), nullptr, &prices,
+                out, bstart, 16u, 1u, fake_ptr, 0u);
+            assert(call_traceback_checked(&tb) == 1u && out[0].lit_len == 2u && out[0].match_len == 6u
+                   && out[0].offset == 10u && tb.out_last_lits == 8u);
+            ++g_pass;
+        }
     }
 }
 
@@ -878,6 +1012,52 @@ static void test_guard_pages_and_toxic_prefix() {
             }
         }
     }
+
+    // 7c. Final long match crossing > 4096: best_flags has ONLY 4096 bytes flush against trailing NOACCESS guard,
+    //     while block_len = 4090 + 10000 = 14090 (proves %%long_match precedes best_flags[cur] read!).
+    {
+        SandwichedGuardBuf g_flags_long(8192u);
+        SandwichedGuardBuf g_lm(4096u);
+        const uint32_t bstart = 20000u;
+        const std::vector<PlannedMatch> plan = {
+            {17u, 6u, 0u},        // short at 17..23
+            {4067u, 10000u, 555u} // long at 4090..14090 (end_rel = 14090 >> 4096!)
+        };
+        const uint32_t flag_cap = 4096u; // ONLY [0..4095] mapped; best_flags[4096..14090] is NOACCESS!
+        const uint32_t blen     = 4090u + 10000u;
+        GuardedFlags src_fl(flag_cap - 1u, 0xFFu); // raw size = 32 + 4096
+        std::vector<bulatlz_opt_zstd_long_match> lm;
+        assert(encode_dp_path(plan, 0u, src_fl, 0x40u, &lm) == blen && lm.size() == 1u);
+
+        MatchList ml;
+        ml.push(bstart + 17u, bstart + 17u - 12u, 6u);
+        ml.finalize_sentinel();
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, flag_cap);
+
+        uint8_t* const f_tail = g_flags_long.tail_aligned(src_fl.raw.size()) + BULATLZ_BEST_DP_GUARD_PREFIX;
+        std::memcpy(f_tail - BULATLZ_BEST_DP_GUARD_PREFIX, src_fl.raw.data(), src_fl.raw.size());
+        auto* const lm_p = reinterpret_cast<bulatlz_opt_zstd_long_match*>(
+            g_lm.tail_aligned(lm.size() * sizeof(bulatlz_opt_zstd_long_match)));
+        std::memcpy(lm_p, lm.data(), lm.size() * sizeof(bulatlz_opt_zstd_long_match));
+        bzs_sequence* const out_p = reinterpret_cast<bzs_sequence*>(g_out.tail_aligned(2u * sizeof(bzs_sequence)));
+
+        // Both C reference and ASM must succeed with zero reads at best_flags[>= 4096]!
+        SeqBuf ref_seqs;
+        uint32_t ref_last = 0u; uint64_t ref_lits = 0u, ref_mats = 0u;
+        assert(bulatlz_traceback_opt_parser_zstd_block_ex(
+            f_tail, bstart, blen, false,
+            ml.cur.data(), ml.pos.data(), ml.len.data(), ml.count(), nullptr, &prices,
+            lm_p, 1u, &ref_seqs.buf, &ref_last, &ref_lits, &ref_mats));
+        assert(ref_seqs.buf.size == 2u && ref_last == 0u && ref_lits == 17u + 4067u);
+
+        bulatlz_traceback_zstd_ctx tb = make_tb_ctx(
+            f_tail, fm.data(), ml.cur.data(), ml.pos.data(), ml.len.data(), nullptr, &prices,
+            out_p, bstart, blen, 0u, lm_p, 1u);
+        assert(call_traceback_checked(&tb) == 2u && tb.out_num_seqs == 2u
+               && tb.out_last_lits == 0u && tb.out_literals == 17u + 4067u
+               && std::memcmp(out_p, ref_seqs.buf.data, 2u * sizeof(bzs_sequence)) == 0);
+        ++g_pass;
+    }
 }
 
 // =============================================================================
@@ -935,9 +1115,18 @@ static void test_random_fuzz_vs_c_ref() {
                 ++pos;
             }
             const uint32_t m_abs = bstart + pos;
+            const bool make_long = ((trial & 2u) != 0u) && (target_len - pos >= 35u) && ((rng.u32() % 5u) == 0u);
+            if (make_long) {
+                const uint32_t max_lml = std::min<uint32_t>(300u, target_len - pos);
+                const uint32_t mlen    = 35u + rng.range(max_lml - 35u + 1u);
+                const uint32_t ldist   = 1u + rng.range(std::min<uint32_t>(m_abs, 65536u));
+                plan.push_back({ll, mlen, ldist});
+                pos += mlen;
+                continue;
+            }
             const uint32_t max_ml = std::min<uint32_t>(BULATLZ_OPT_ZSTD_MAX_LEN, target_len - pos);
             const uint32_t mlen = BULATLZ_OPT_ZSTD_MIN_LEN + rng.range(max_ml - BULATLZ_OPT_ZSTD_MIN_LEN + 1u);
-            plan.push_back({ll, mlen});
+            plan.push_back({ll, mlen, 0u});
 
             // Optional noise matches inside the literal gap before m_abs
             if (ll > 1u && (rng.u32() & 1u) != 0u) {
@@ -979,13 +1168,15 @@ static void test_random_fuzz_vs_c_ref() {
         ml.finalize_sentinel();
 
         GuardedFlags flags(target_len, static_cast<uint8_t>(rng.u32()));
-        assert(encode_dp_path(plan, tail_lits, flags, (trial & 2u) ? 0x40u : 0u) == target_len);
+        std::vector<bulatlz_opt_zstd_long_match> lm;
+        assert(encode_dp_path(plan, tail_lits, flags, (trial & 2u) ? 0x40u : 0u, &lm) == target_len);
         const std::vector<uint16_t> fm = ml.build_first_match(bstart, target_len);
 
         char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "fuzz_syn_%u_len=%u_sd=%d", trial, target_len, use_sd ? 1 : 0);
+        std::snprintf(lbl, sizeof(lbl), "fuzz_syn_%u_len=%u_sd=%d_lm=%zu", trial, target_len, use_sd ? 1 : 0, lm.size());
         compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, use_sd ? sd.data() : nullptr,
-                         prices, bstart, target_len, tail_lits != 0u ? 1u : 0u);
+                         prices, bstart, target_len, tail_lits != 0u ? 1u : 0u,
+                         lm.empty() ? nullptr : lm.data(), static_cast<uint32_t>(lm.size()));
     }
 
     // 8b. 32 real Pass 3 (pure k2..k5 & inline s3_k2..k5 with local out_offset) -> ASM vs C traceback
@@ -1017,8 +1208,10 @@ static void test_random_fuzz_vs_c_ref() {
         MatchList ml;
         for (uint32_t p = 1u; p < n; ++p) {
             if ((rng.u32() % 4u) != 0u) { continue; }
+            const uint32_t max_l = (p + 35u <= n) ? std::min<uint32_t>(120u, n - p) : BULATLZ_OPT_ZSTD_MAX_LEN;
             for (uint32_t m = 0u, cnt = 1u + rng.range(6u); m < cnt; ++m) {
-                ml.push(p, p - (1u + rng.range(p)), 3u + rng.range(36u));
+                const uint32_t clen = 3u + rng.range(std::max<uint32_t>(1u, max_l - 2u));
+                ml.push(p, p - (1u + rng.range(p)), clen);
             }
         }
         const size_t nv = ml.count();
@@ -1038,6 +1231,7 @@ static void test_random_fuzz_vs_c_ref() {
         std::vector<uint16_t> fm(n, 0xDEADu);
         std::vector<uint32_t> sd(n, 0u);
         std::vector<bulatlz_ht3_entry> ht3(bulatlz_ht3_entries(10u), bulatlz_ht3_entry{0u, 0u});
+        bulatlz_opt_zstd_long_match lm[BULATLZ_OPT_ZSTD_LONG_MATCH_CAP]{};
 
         bulatlz_opt_parser_zstd_ctx ctx{};
         ctx.src            = src.data();
@@ -1045,6 +1239,9 @@ static void test_random_fuzz_vs_c_ref() {
         ctx.short_max_dist = 4096u;
         ctx.ht3            = use_s3 ? ht3.data() : nullptr;
         ctx.ht3_shift      = bulatlz_ht3_shift(10u);
+        ctx.long_matches   = lm;
+        ctx.stretch_start  = 0u;
+        ctx.block_end      = n;
         bulatlz_reset_opt_parser_zstd_block(&ctx);
 
         const bulatlz_opt_parser_zstd_kernel_fn fn = use_s3 ? kS3[trial % 4u] : kPure[trial % 4u];
@@ -1052,20 +1249,26 @@ static void test_random_fuzz_vs_c_ref() {
         ctx.best_flags = flags.data(); ctx.first_match = fm.data(); ctx.short_dist = use_s3 ? sd.data() : nullptr;
         (void)fn(&ctx);
 
-        if (split < n) {
+        if (ctx.pos_cur < n) {
+            const uint32_t resume = ctx.pos_cur;
             ctx.matches = strided.data();
-            ctx.pos_start = split; ctx.pos_end = n;
-            ctx.best_flags = flags.data() + split; ctx.first_match = fm.data() + split;
-            ctx.short_dist = use_s3 ? (sd.data() + split) : nullptr;
+            ctx.pos_start = resume; ctx.pos_end = n;
+            ctx.best_flags = flags.data() + resume; ctx.first_match = fm.data() + resume;
+            ctx.short_dist = use_s3 ? (sd.data() + resume) : nullptr;
             (void)fn(&ctx);
         }
+        assert(ctx.pos_cur == n);
 
-        flags[n] = static_cast<uint8_t>(ctx.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
-        const bool end_in_lit = ((ctx.dp_L - prices.ll_prices[ctx.litlen]) >> 5) < (ctx.dp_M_cur >> 5);
+        const bool ended_on_long = (ctx.long_match_count > 0u && lm[ctx.long_match_count - 1u].end_rel == n);
+        if (!ended_on_long) {
+            flags[n] = static_cast<uint8_t>(ctx.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
+        }
+        const bool end_in_lit = (!ended_on_long)
+                             && (((ctx.dp_L - prices.ll_prices[ctx.litlen]) >> 5) < (ctx.dp_M_cur >> 5));
         char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "fuzz_p3_t%u_s3=%d_n=%u", trial, use_s3 ? 1 : 0, n);
+        std::snprintf(lbl, sizeof(lbl), "fuzz_p3_t%u_s3=%d_n=%u_lm=%u", trial, use_s3 ? 1 : 0, n, ctx.long_match_count);
         compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, use_s3 ? sd.data() : nullptr,
-                         prices, 0u, n, end_in_lit ? 1u : 0u);
+                         prices, 0u, n, end_in_lit ? 1u : 0u, lm, ctx.long_match_count);
     }
 }
 

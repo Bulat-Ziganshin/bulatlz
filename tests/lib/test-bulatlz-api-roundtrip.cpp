@@ -5,7 +5,8 @@
 // Test index:
 //   - test_deflate_roundtrip_and_matrix        : empty, M=32/64 boundary sizes, block=1/16, RLE/random, N*W*M*K matrix
 //   - test_zstd_roundtrip_and_matrix           : empty (9 B frame), short sizes, dict<block, RLE/random, N*W*M*K parity,
-//                                                stretch-4096 boundaries, Variant B crossing matches, lit-continuation & 12,552-match early flush
+//                                                stretch-4096 boundaries, Variant B crossing matches, lit-continuation, 12,552-match early flush,
+//                                                and long matches (>34 up to 131072, tiny/boundary blocks 34..4097, M=32/64 parity, -m34 path)
 //   - test_zstd_content_checksum               : XXH64 checksum frame layout, corruption detection, tight dst_cap
 //   - test_zero_init_defaults_and_level_roundtrip: zero-init resolution, 512 B/16 B empty-level tables, levels 8..15 & ht3 downsizing round-trip
 //   - test_cctx_reuse_and_error_recovery       : DEFLATE & Zstd reuse, mid-stream/tail DST_TOO_SMALL recovery,
@@ -461,6 +462,118 @@ void test_zstd_roundtrip_and_matrix() {
                 assert(bulatlz_compress_chunk(cctx.raw(), dense.data(), pref_len, query_len, 0u,
                                               nullptr, 0u, nullptr, BULATLZ_END_FINISH, &cst_p3) == BULATLZ_OK);
                 assert(cst_p3.matches == cst0.matches && cst_p3.estimated_cost == cst0.estimated_cost);
+            }
+        }
+
+        // 6e. Zstd long matches (> 34 bytes, up to 131072): crossing batch / 4096 stretch / 128 KiB block boundaries,
+        //     tiny & boundary block sizes (34/35/36/64/4096/4097), N=3/4/5, M=32/64 parity, Pass 3/4 parity, and -m34 path
+        {
+            // Build a 180 KiB payload with:
+            //   - 500 B repeat crossing batch boundary + 4 B ht3 tail repeat right after
+            //   - 5,000 B repeat crossing 4096 stretch boundary (starts at 4090 -> ends at 9090 > 4096)
+            //   - 65,536 B repeat crossing the 128 KiB block boundary (starts at 100,000 -> crosses 131,072)
+            std::vector<uint8_t> pay = make_random(180000u, 0x8301ULL);
+            std::memcpy(pay.data() + 3000u, pay.data() + 200u, 500u);
+            std::memcpy(pay.data() + 3504u, pay.data() + 3470u, 4u); // 4 B inside trailing 64 B of [3000..3500)
+            std::memcpy(pay.data() + 4090u, pay.data() + 10000u, 5000u);
+            // Reverse copy order so match at 10000..15000 references 4090..9090 AND place a 5000 B repeat at 12280..17280 (crossing stretch 3!)
+            std::memcpy(pay.data() + 12280u, pay.data() + 4090u, 5000u);
+            std::memcpy(pay.data() + 100000u, pay.data() + 20000u, 65536u);
+
+            for (uint32_t N : {3u, 4u, 5u}) {
+                size_t   sz_m34 = 0u, sz_m256 = 0u, sz_m128k = 0u;
+                uint64_t tok_m34 = 0u, tok_m256 = 0u, tok_m128k = 0u;
+                for (uint32_t max_l : {34u, 35u, 256u, 4096u, 65536u, 131072u, UINT32_MAX}) {
+                    std::vector<uint8_t> ref_m32;
+                    for (uint32_t M : {32u, 64u}) {
+                        if (M == 64u && max_l != 256u && max_l != 4096u && max_l != 131072u) {
+                            continue;
+                        }
+                        bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+                        zp.min_match_len   = N;
+                        zp.fast_match_len  = M;
+                        zp.max_match_len   = max_l;
+                        zp.dict_size       = 131072u;
+                        zp.block_size      = 131072u;
+                        zp.hash_bits       = 12u;
+                        auto                 padded = make_padded(pay, zp);
+                        const size_t         bound  = bulatlz::compress_bound(zp, pay.size());
+                        std::vector<uint8_t> d0(bound), d128(bound);
+                        size_t               s0 = 0u, s128 = 0u;
+                        bulatlz::Stats       st0{}, st128{}, st_p3{};
+                        assert(cctx.compress(zp, pay.data(), pay.size(), d0.data(), d0.size(), s0, &st0) == BULATLZ_OK);
+                        assert(cctx.compress(zp, padded.data(), pay.size(), padded.size() - pay.size(),
+                                             d128.data(), d128.size(), s128, &st128) == BULATLZ_OK);
+                        assert(s0 == s128 && std::memcmp(d0.data(), d128.data(), s0) == 0);
+                        assert(st0.estimated_cost == st128.estimated_cost
+                               && st0.match_tokens == st128.match_tokens && st0.literals == st128.literals);
+                        if (max_l == 34u) {
+                            assert(st0.candidates == st128.candidates && st0.matches == st128.matches);
+                        }
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                        verify_zstd_decompress(d0.data(), s0, pay);
+#endif
+                        if (M == 32u) {
+                            ref_m32.assign(d0.begin(), d0.begin() + static_cast<ptrdiff_t>(s0));
+                            // Pass 3 vs Pass 4 exact cost/match parity on single-block slice (no inter-block adaptive update)
+                            // and Pass 3 overrun parity on the full multi-block payload.
+                            if (max_l == 256u || max_l == 131072u) {
+                                bulatlz::Params zp3 = zp;
+                                zp3.pass            = BULATLZ_PASS_PARSE;
+                                size_t         dummy = 0u;
+                                bulatlz::Stats st_p3_ov{};
+                                assert(cctx.compress(zp3, pay.data(), pay.size(), nullptr, 0u, dummy, &st_p3)
+                                       == BULATLZ_OK);
+                                assert(cctx.compress(zp3, padded.data(), pay.size(), padded.size() - pay.size(),
+                                                     nullptr, 0u, dummy, &st_p3_ov)
+                                       == BULATLZ_OK);
+                                assert(st_p3.estimated_cost == st_p3_ov.estimated_cost);
+
+                                const size_t   sb_len = 131072u;
+                                size_t         sb_sz  = 0u;
+                                bulatlz::Stats sb_p4{}, sb_p3{};
+                                assert(cctx.compress(zp, pay.data(), sb_len, d0.data(), d0.size(), sb_sz, &sb_p4)
+                                       == BULATLZ_OK);
+                                assert(cctx.compress(zp3, pay.data(), sb_len, nullptr, 0u, dummy, &sb_p3)
+                                       == BULATLZ_OK);
+                                assert(sb_p3.estimated_cost == sb_p4.estimated_cost
+                                       && sb_p3.matches == sb_p4.matches && sb_p3.candidates == sb_p4.candidates);
+                            }
+                            if (max_l == 34u) { sz_m34 = s0; tok_m34 = st0.match_tokens; }
+                            if (max_l == 256u) { sz_m256 = s0; tok_m256 = st0.match_tokens; }
+                            if (max_l == 131072u) { sz_m128k = s0; tok_m128k = st0.match_tokens; }
+                        } else {
+                            // M=32 and M=64 must produce bit-identical Zstd frames even with long matches!
+                            assert(s0 == ref_m32.size() && std::memcmp(d0.data(), ref_m32.data(), s0) == 0);
+                        }
+                    }
+                }
+                assert(sz_m256 < sz_m34 && tok_m256 < tok_m34);
+                assert(sz_m128k < sz_m256 && tok_m128k < tok_m256);
+            }
+
+            // Tiny & boundary block sizes (34, 35, 36, 64, 4096, 4097) on long-repeat payloads (non-final tail clamp!)
+            std::vector<uint8_t> aaa5k(5000u, static_cast<uint8_t>('A'));
+            std::vector<uint8_t> pat5k = make_text_like(5000u, 0x8302ULL);
+            for (const std::vector<uint8_t>* ppay : {&aaa5k, &pat5k}) {
+                for (uint32_t blk : {34u, 35u, 36u, 64u, 4096u, 4097u}) {
+                    for (uint32_t N : {3u, 4u, 5u}) {
+                        bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+                        zp.min_match_len   = N;
+                        zp.max_match_len   = 131072u;
+                        zp.block_size      = blk;
+                        zp.hash_bits       = 9u;
+                        std::vector<uint8_t> dst(bulatlz::compress_bound(zp, ppay->size()));
+                        size_t               osz = 0u;
+                        bulatlz::Stats       st{};
+                        assert(cctx.compress(zp, ppay->data(), ppay->size(), dst.data(), dst.size(), osz, &st)
+                               == BULATLZ_OK);
+                        assert(st.blocks == (ppay->size() + blk - 1u) / blk);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                        verify_zstd_decompress(dst.data(), osz, *ppay);
+#endif
+                    }
+                }
             }
         }
     }
@@ -1058,10 +1171,12 @@ void test_overrun_parity_and_short_matches() {
                         std::vector<uint8_t> src_buf(payload.size() + 256u);
                         std::memcpy(src_buf.data(), payload.data(), payload.size());
                         std::vector<uint8_t> dst(bound);
+                        uint64_t             ov128_cand = 0u, ov128_mat = 0u;
                         for (size_t oi = 0u; oi < sizeof(overruns) / sizeof(overruns[0]); ++oi) {
                             const size_t ov = overruns[oi];
                             // Full fill sweep for W=8, single varying fill for W=16/32 to keep runtime snappy
                             const size_t nfills = (W == 8u) ? 4u : 1u;
+                            uint64_t     fill0_cand = 0u, fill0_mat = 0u;
                             for (size_t fi = 0u; fi < nfills; ++fi) {
                                 const uint8_t fill = fills[(fi + oi) & 3u];
                                 std::memset(src_buf.data() + payload.size(), fill, 256u);
@@ -1072,12 +1187,25 @@ void test_overrun_parity_and_short_matches() {
                                        == BULATLZ_OK);
                                 assert(out_sz == ref_sz);
                                 assert(std::memcmp(dst.data(), ref_out.data(), ref_sz) == 0);
-                                assert(st.candidates == ref_st.candidates);
-                                assert(st.matches == ref_st.matches);
+                                if (fi == 0u) {
+                                    fill0_cand = st.candidates;
+                                    fill0_mat  = st.matches;
+                                } else {
+                                    // Padding bytes must never affect even Pass 1/2 skip telemetry at fixed src_overrun
+                                    assert(st.candidates == fill0_cand && st.matches == fill0_mat);
+                                }
+                                if (codecs[ci] == BULATLZ_CODEC_DEFLATE) {
+                                    assert(st.candidates == ref_st.candidates);
+                                    assert(st.matches == ref_st.matches);
+                                }
                                 assert(st.estimated_cost == ref_st.estimated_cost);
                                 assert(st.literals == ref_st.literals);
                                 assert(st.match_tokens == ref_st.match_tokens);
                                 assert(st.compressed_size == ref_st.compressed_size);
+                            }
+                            if (ov == 128u) {
+                                ov128_cand = fill0_cand;
+                                ov128_mat  = fill0_mat;
                             }
                         }
 
@@ -1090,7 +1218,11 @@ void test_overrun_parity_and_short_matches() {
                                                  dst.data(), dst.size(), out_sz, &st)
                                    == BULATLZ_OK);
                             assert(out_sz == ref_sz && std::memcmp(dst.data(), ref_out.data(), ref_sz) == 0);
-                            assert(st.candidates == ref_st.candidates && st.matches == ref_st.matches);
+                            assert(st.estimated_cost == ref_st.estimated_cost);
+                            assert(st.candidates == ov128_cand && st.matches == ov128_mat);
+                            if (codecs[ci] == BULATLZ_CODEC_DEFLATE) {
+                                assert(st.candidates == ref_st.candidates && st.matches == ref_st.matches);
+                            }
                         }
 
                         // Diagnostic Pass 1..3 parity between src_overrun == 0 and src_overrun == 128
@@ -1112,8 +1244,10 @@ void test_overrun_parity_and_short_matches() {
                                                      nullptr, 0u, dummy_out, &s128)
                                        == BULATLZ_OK);
                                 assert(s0.positions == s128.positions);
-                                assert(s0.candidates == s128.candidates);
-                                assert(s0.matches == s128.matches);
+                                if (codecs[ci] == BULATLZ_CODEC_DEFLATE || dpasses[pi] != BULATLZ_PASS_PARSE) {
+                                    assert(s0.candidates == s128.candidates);
+                                    assert(s0.matches == s128.matches);
+                                }
                                 assert(s0.estimated_cost == s128.estimated_cost);
                             }
                         }
@@ -1153,7 +1287,10 @@ void test_overrun_parity_and_short_matches() {
                        == BULATLZ_OK);
                 assert(sz0 == sz128 && std::memcmp(d0.data(), d128.data(), sz0) == 0);
                 assert(st0.matches > 0u && st0.match_tokens > 0u);
-                assert(st0.matches == st128.matches && st0.match_tokens == st128.match_tokens);
+                assert(st0.match_tokens == st128.match_tokens && st0.estimated_cost == st128.estimated_cost);
+                if (codecs[ci] == BULATLZ_CODEC_DEFLATE) {
+                    assert(st0.matches == st128.matches);
+                }
                 if (codecs[ci] == BULATLZ_CODEC_DEFLATE) {
 #ifdef BULATLZ_HAS_ZLIB
                     verify_inflate(d0.data(), sz0, payload);

@@ -196,10 +196,25 @@ endstruc
 ;   bulatlz_asm_opt_parser_zstd_s3_k5_avx2
 ; =============================================================================
 
+%define OPT_ZSTD_NUM_ML_CODES        53
 %define OPT_ZSTD_MAX_LEN             34
 %define OPT_ZSTD_MAX_LL              128
+%define OPT_ZSTD_LONG_MATCH_CAP      128
+%define OPT_ZSTD_HT3_SKIP_WARMUP     64
+%define OPT_ZSTD_INF_STATE           0x40000000
 
-; Fixed 4-alphabet RFC 8878 price tables + inverted length masks for Zstd optimal parser (3712 bytes).
+; Side-band long-match entry (> 34 bytes) written by Pass 3 and consumed by Pass 4 traceback (12 bytes).
+struc OptZstdLongMatch
+    .end_rel:        resd 1    ; +0  ((p + len) - stretch_start)
+    .len:            resd 1    ; +4  (actual match length > 34)
+    .dist:           resd 1    ; +8  (match distance >= 1)
+endstruc
+
+%if OptZstdLongMatch_size != 12
+    %error "OptZstdLongMatch_size mismatch with lib/asm/x64_abi.h (expected 12)"
+%endif
+
+; Fixed 4-alphabet RFC 8878 price tables + inverted length masks for Zstd optimal parser (3840 bytes).
 struc OptParserZstdPrices
     .of_prices_lz:   resw 64   ; +0    (128 B: indexed by lzcnt64(dist + 3))
     .lit_prices:     resd 256  ; +128  (1024 B: lit_price << 5)
@@ -208,37 +223,43 @@ struc OptParserZstdPrices
     .diff_ll:        resd 129  ; +1796 (516 B: signed ll_prices[k+1] - ll_prices[k], [128] = 0)
     ._pad:           resd 6    ; +2312 (24 B: pad to 32-byte multiple)
     .inv_m:          resw 688  ; +2336 (1376 B: inv_m[-8..34], row 0 at +2592)
+    .ml_code_prices: resw 64   ; +3712 (128 B: RFC 8878 ML code [0..52] Q8 price, unshifted)
 endstruc
 
-%if OptParserZstdPrices_size != 3712
-    %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 3712)"
+%if OptParserZstdPrices_size != 3840
+    %error "OptParserZstdPrices_size mismatch with lib/asm/x64_abi.h (expected 3840)"
 %endif
 
-; Streaming context struct for 2-state AVX2 Zstd optimal parser (232 bytes).
+; Streaming context struct for 2-state AVX2 Zstd optimal parser (256 bytes).
 struc OptParserZstdCtx
-    .src:            resq 1    ; +0
-    .matches:        resq 1    ; +8   (cur at +0, pos at +OUT_STRIDE, len at +2*OUT_STRIDE)
-    .prices:         resq 1    ; +16
-    .cost_base:      resq 1    ; +24  (in/out accumulated renormalized base cost)
-    .pos_start:      resd 1    ; +32  (inclusive start position)
-    .pos_end:        resd 1    ; +36  (exclusive end position)
-    .match_idx:      resd 1    ; +40  (in/out match index)
-    .dp_M_cur:       resd 1    ; +44  (in/out dp_M[pos])
-    .dp_M_p1:        resd 1    ; +48  (in/out dp_M[pos + 1])
-    .dp_L:           resd 1    ; +52  (in/out dp_L[pos], incl. ll_prices[litlen])
-    .litlen:         resd 1    ; +56  (in/out literal run length in [0..128])
-    .short_max_dist: resd 1    ; +60  (s3 only: max allowed short-match dist <= 0x1FFFFFFF)
-    .dp:             resd 32   ; +64  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
-    .best_flags:     resq 1    ; +192 (out: best_flags[pos_end - pos_start])
-    .ht3:            resq 1    ; +200 (s3 only: (1 << (32 - ht3_shift))-entry 8B table {pos_p1, data4})
-    .short_dist:     resq 1    ; +208 (s3 only: out packed (short_len << 29) | dist)
-    .ht3_shift:      resd 1    ; +216 (s3 only: 32 - ht3_bits in [8..31])
-    ._pad:           resd 1    ; +220
-    .first_match:    resq 1    ; +224 (out: uint16_t first_match[pos_end - pos_start], entry match_idx)
+    .src:              resq 1  ; +0
+    .matches:          resq 1  ; +8   (cur at +0, pos at +OUT_STRIDE, len at +2*OUT_STRIDE)
+    .prices:           resq 1  ; +16
+    .cost_base:        resq 1  ; +24  (in/out accumulated renormalized base cost)
+    .pos_start:        resd 1  ; +32  (inclusive start position)
+    .pos_end:          resd 1  ; +36  (exclusive end position)
+    .match_idx:        resd 1  ; +40  (in/out match index)
+    .dp_M_cur:         resd 1  ; +44  (in/out dp_M[pos])
+    .dp_M_p1:          resd 1  ; +48  (in/out dp_M[pos + 1])
+    .dp_L:             resd 1  ; +52  (in/out dp_L[pos], incl. ll_prices[litlen])
+    .litlen:           resd 1  ; +56  (in/out literal run length in [0..128])
+    .short_max_dist:   resd 1  ; +60  (s3 only: max allowed short-match dist <= 0x1FFFFFFF)
+    .dp:               resd 32 ; +64  (in/out Modulo-2 dp_M[pos+2 .. pos+33], 128 B)
+    .best_flags:       resq 1  ; +192 (out: best_flags[pos_end - pos_start])
+    .ht3:              resq 1  ; +200 (s3 only: (1 << (32 - ht3_shift))-entry 8B table {pos_p1, data4})
+    .short_dist:       resq 1  ; +208 (s3 only: out packed (short_len << 29) | dist)
+    .ht3_shift:        resd 1  ; +216 (s3 only: 32 - ht3_bits in [8..31])
+    ._pad:             resd 1  ; +220
+    .first_match:      resq 1  ; +224 (out: uint16_t first_match[pos_end - pos_start], entry match_idx)
+    .long_matches:     resq 1  ; +232 (out: stretch long-match buffer)
+    .stretch_start:    resd 1  ; +240 (logical start position of current stretch)
+    .block_end:        resd 1  ; +244 (exclusive logical end of current block >= pos_end)
+    .pos_cur:          resd 1  ; +248 (out: reached logical position)
+    .long_match_count: resd 1  ; +252 (in/out: entries written to long_matches[])
 endstruc
 
-%if OptParserZstdCtx_size != 232
-    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 232)"
+%if OptParserZstdCtx_size != 256
+    %error "OptParserZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 256)"
 %endif
 
 ; =============================================================================
@@ -246,24 +267,27 @@ endstruc
 ;   bulatlz_asm_traceback_zstd_avx2
 ; =============================================================================
 
-; Context struct for AVX2 Zstd backward traceback (88 bytes).
+; Context struct for AVX2 Zstd backward traceback (104 bytes).
 struc TracebackZstdCtx
-    .best_flags:     resq 1    ; +0   (best_flags[0..block_len] with 32B guard prefix)
-    .first_match:    resq 1    ; +8   (const uint16_t* first_match[0..block_len-1])
-    .blk_cur:        resq 1    ; +16  (SoA match cur[] with UINT32_MAX sentinel)
-    .blk_pos:        resq 1    ; +24  (SoA match pos[])
-    .blk_len:        resq 1    ; +32  (SoA match len[])
-    .short_dist:     resq 1    ; +40  (optional short_dist[0..block_len-1], NULL when N != 3)
-    .prices:         resq 1    ; +48  (OptParserZstdPrices*, reads of_prices_lz[0..63] at +0)
-    .out_seqs:       resq 1    ; +56  (preallocated >= block_len / 3 + 2 bzs_sequence entries)
-    .block_start:    resd 1    ; +64  (logical start position of this block)
-    .block_len:      resd 1    ; +68  (block length in bytes)
-    .end_in_lit:     resd 1    ; +72  (0 = end in match, non-zero = end in literal)
-    .out_num_seqs:   resd 1    ; +76  (out: number of sequences written)
-    .out_last_lits:  resd 1    ; +80  (out: trailing literals after last match)
-    .out_literals:   resd 1    ; +84  (out: total literal bytes in block)
+    .best_flags:       resq 1  ; +0   (best_flags[0..block_len] with 32B guard prefix)
+    .first_match:      resq 1  ; +8   (const uint16_t* first_match[0..block_len-1])
+    .blk_cur:          resq 1  ; +16  (SoA match cur[] with UINT32_MAX sentinel)
+    .blk_pos:          resq 1  ; +24  (SoA match pos[])
+    .blk_len:          resq 1  ; +32  (SoA match len[])
+    .short_dist:       resq 1  ; +40  (optional short_dist[0..block_len-1], NULL when N != 3)
+    .prices:           resq 1  ; +48  (OptParserZstdPrices*, reads of_prices_lz[0..63] at +0)
+    .out_seqs:         resq 1  ; +56  (preallocated >= block_len / 3 + 2 bzs_sequence entries)
+    .block_start:      resd 1  ; +64  (logical start position of this block)
+    .block_len:        resd 1  ; +68  (block length in bytes)
+    .end_in_lit:       resd 1  ; +72  (0 = end in match, non-zero = end in literal)
+    .out_num_seqs:     resd 1  ; +76  (out: number of sequences written)
+    .out_last_lits:    resd 1  ; +80  (out: trailing literals after last match)
+    .out_literals:     resd 1  ; +84  (out: total literal bytes in block)
+    .long_matches:     resq 1  ; +88  (optional sorted long matches, NULL when count == 0)
+    .num_long_matches: resd 1  ; +96  (number of entries in long_matches[])
+    ._pad:             resd 1  ; +100
 endstruc
 
-%if TracebackZstdCtx_size != 88
-    %error "TracebackZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 88)"
+%if TracebackZstdCtx_size != 104
+    %error "TracebackZstdCtx_size mismatch with lib/asm/x64_abi.h (expected 104)"
 %endif
