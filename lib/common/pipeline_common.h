@@ -113,12 +113,11 @@ typedef struct bulatlz_mf_workspace {
     uint8_t*            best_dp_raw;
     uint8_t*            best_dp_bytes;
     size_t              best_dp_cap;
-    uint32_t*           first_match;
+    uint16_t*           first_match;
     size_t              first_match_cap;
     uint32_t*           short_dist;
     size_t              short_dist_cap;
     bulatlz_match_buf   blk_matches;
-    uint32_t            batch_match_base;
 
     bool                 lut_inited;
     bool                 table_dirty;
@@ -283,7 +282,9 @@ static inline uint32_t bulatlz_mf_runner_hashed_end(const bulatlz_chunk_plan* pl
 
 /*
  * Executes one batch of Pass 1 (advancing `*cur` up to `batch_limit`), followed
- * optionally by Pass 2, `blk_matches` recording, and Pass 3 sentinel writing.
+ * optionally by Pass 2 (writing into `ws->matches` starting at `out_offset`),
+ * `blk_matches` recording, and Pass 3 sentinel writing. If `out_nout != NULL`,
+ * stores the number of Pareto-optimal matches emitted by Pass 2 in this batch.
  */
 bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
                                     uint32_t*                cur,
@@ -291,12 +292,30 @@ bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
                                     bool                     run_pass2,
                                     bool                     record_matches,
                                     bool                     write_sentinels,
+                                    uint32_t                 out_offset,
+                                    uint32_t*                out_nout,
                                     bulatlz_mf_stats*        stats);
+
+/*
+ * Advances `*cur` up to `target` using insert-only Pass 1 (respecting `is_final`
+ * and `genuine_end`), keeping the 2D hash table up to date without running Pass 2.
+ */
+void bulatlz_mf_skip_insert(const bulatlz_mf_runner* r,
+                            uint32_t*                cur,
+                            uint32_t                 target);
 
 /* Runs the complete Pass 1 or Pass 1+2 loop for diagnostic modes (`pass` 1 or 2). */
 void bulatlz_mf_run_pass1_or_pass2(const bulatlz_mf_runner* r,
                                    bool                     run_pass2,
                                    bulatlz_mf_stats*        stats);
+
+/* Inserts genuine 4-byte entries for `[start_pos .. end_pos)` into `ht3`. */
+void bulatlz_ht3_warmup_range(bulatlz_ht3_entry* ht3,
+                              uint32_t           ht3_shift,
+                              const uint8_t*     real_buf,
+                              uint32_t           buf_logical_start,
+                              uint32_t           start_pos,
+                              uint32_t           end_pos);
 
 static inline uint32_t bulatlz_ht3_genuine_end(uint32_t logical_end) {
     return (logical_end >= BULATLZ_HT3_SHORT_MAX_LEN)
@@ -428,6 +447,10 @@ typedef struct bulatlz_codec_ops {
                                   const bulatlz_resolved_params* p,
                                   const bulatlz_chunk_plan*      plan,
                                   const bulatlz_mf_runner*       runner);
+    bulatlz_status (*run_chunk_blocks)(bulatlz_mf_workspace*  ws,
+                                       void*                  pipe,
+                                       bulatlz_block_run_ctx* blk,
+                                       bulatlz_mf_stats*      mf_stats);
     uint64_t       (*run_parser_step)(bulatlz_mf_workspace* ws,
                                       void*                 pipe,
                                       uint32_t              pos_start,

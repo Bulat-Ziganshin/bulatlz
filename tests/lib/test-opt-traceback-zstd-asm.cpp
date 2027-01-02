@@ -5,14 +5,14 @@
 // compares `bulatlz_asm_traceback_zstd_avx2()` bit-for-bit against C reference
 // `bulatlz_traceback_opt_parser_zstd_block()`.
 // Layout:
-//   - test_empty_and_abi_contracts          : ABI layout, LIT_FROM_M=0x80, guard prefix, sentinel helper, empty block w/ NULL ptrs
+//   - test_empty_and_abi_contracts          : ABI layout, OUT_STRIDE/stretch constants, LIT_FROM_M=0x80, guard prefix, sentinel helper, empty block w/ NULL ptrs
 //   - test_all_literal_and_trailing_literals: all-literal blocks (1..1000, incl. NULL match/out ptrs) & trailing lits 0..70
-//   - test_preceding_literal_runs_and_reverse: MATCH_FROM_L runs 0..257 (at pos 0 & mid-block), back-to-back reverse, unused bit-6 noise
-//   - test_match_lengths_and_blk_tie_breaking: len 3..34 boundaries, blk_len filtering, equal-price last-wins tie-break, 0xFFFF price
+//   - test_preceding_literal_runs_and_reverse: MATCH_FROM_L runs 0..257 (at pos 0 & mid-block), lit-continuation best_flags[0]=0x80, back-to-back reverse, unused bit-6 noise
+//   - test_match_lengths_and_blk_tie_breaking: len 3..34 boundaries, blk_len filtering, equal-price last-wins tie-break, 0xFFFF price, uint16_t first_match up to 16399 & >32767
 //   - test_short_dist_tie_breaking_and_null : N=3 short_dist equal/cheaper/too-short/0-Pass2/0x1FFFFFFF cases & N=4/5 NULL short_dist
 //   - test_high_block_start_and_dist_clamp  : block_start near 2 GiB & UINT32_MAX-1, dist >= 0xFFFFFFFD clamping to of_prices_lz[31]
-//   - test_guard_pages_and_toxic_prefix     : hardware NOACCESS/PROT_NONE guard pages (best_flags -32/+1, sentinel, out_seqs) & toxic prefix
-//   - test_random_fuzz_vs_c_ref             : randomized synthetic DP streams & real Pass 3 (k2..k5, s3_k2..k5) vs C reference
+//   - test_guard_pages_and_toxic_prefix     : hardware NOACCESS/PROT_NONE guard pages (best_flags -32/+1, uint16_t first_match, sentinel, out_seqs) & toxic prefix
+//   - test_random_fuzz_vs_c_ref             : randomized synthetic DP streams & real Pass 3 (k2..k5, s3_k2..k5, local out_offset) vs C reference
 
 #include <algorithm>
 #include <cassert>
@@ -104,14 +104,15 @@ struct MatchList {
         if (cur.size() == pos.size()) { cur.push_back(std::numeric_limits<uint32_t>::max()); }
         else { cur[pos.size()] = std::numeric_limits<uint32_t>::max(); }
     }
-    std::vector<uint32_t> build_first_match(uint32_t block_start, uint32_t block_len) const {
-        std::vector<uint32_t> fm(block_len, 0u);
+    std::vector<uint16_t> build_first_match(uint32_t block_start, uint32_t block_len) const {
+        std::vector<uint16_t> fm(block_len, 0u);
         size_t idx = 0u;
         const size_t nv = count();
         for (uint32_t p = 0u; p < block_len; ++p) {
             const uint32_t abs_p = block_start + p;
             while (idx < nv && cur[idx] < abs_p) { ++idx; }
-            fm[p] = static_cast<uint32_t>(idx);
+            assert(idx <= std::numeric_limits<uint16_t>::max());
+            fm[p] = static_cast<uint16_t>(idx);
         }
         return fm;
     }
@@ -130,7 +131,7 @@ struct GuardedFlags {
 
 struct PlannedMatch { uint32_t lit_len, match_len; };
 
-static bulatlz_traceback_zstd_ctx make_tb_ctx(const uint8_t* flags, const uint32_t* fm,
+static bulatlz_traceback_zstd_ctx make_tb_ctx(const uint8_t* flags, const uint16_t* fm,
                                               const uint32_t* blk_cur, const uint32_t* blk_pos,
                                               const uint32_t* blk_len, const uint32_t* sd,
                                               const bulatlz_opt_parser_zstd_prices* prices,
@@ -186,7 +187,7 @@ static uint32_t encode_dp_path(const std::vector<PlannedMatch>& plan,
 
 static void compare_vs_c_ref(const char* label,
                              const uint8_t* best_flags,
-                             const uint32_t* first_match,
+                             const uint16_t* first_match,
                              const MatchList& ml,
                              const uint32_t* short_dist,
                              const bulatlz_opt_parser_zstd_prices& prices,
@@ -317,6 +318,11 @@ static void test_empty_and_abi_contracts() {
     assert(BULATLZ_OPT_ZSTD_FLAG_MATCH_FROM_L == 0x20u);
     assert(BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M == 0x80u);
     assert(BULATLZ_BEST_DP_GUARD_PREFIX == 32u);
+    assert(BULATLZ_OUT_STRIDE_BYTES == 65600u);
+    assert(BULATLZ_OUT_STRIDE_U32 == 16400u);
+    assert(BULATLZ_OPT_ZSTD_STRETCH_POS == 4096u);
+    assert(BULATLZ_OPT_ZSTD_STRETCH_FLAG_CAP == 4131u);
+    assert(BULATLZ_STRETCH_MATCH_FLUSH_LIMIT == 12552u);
     assert(sizeof(bulatlz_traceback_zstd_ctx) == 88u);
     assert(sizeof(bzs_sequence) == 12u);
     assert(offsetof(bzs_sequence, lit_len) == 0u);
@@ -380,7 +386,7 @@ static void test_all_literal_and_trailing_literals() {
             encode_dp_path({}, blen, flags, 0x40u);
             MatchList ml;
             ml.finalize_sentinel();
-            const std::vector<uint32_t> fm = ml.build_first_match(0u, blen);
+            const std::vector<uint16_t> fm = ml.build_first_match(0u, blen);
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "all_lit_len=%u_pf=0x%02X", blen, pfill);
             compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, nullptr, prices, 0u, blen, 1u);
@@ -406,7 +412,7 @@ static void test_all_literal_and_trailing_literals() {
             MatchList ml;
             ml.push(bstart + lead, bstart + lead - 12u, 6u);
             ml.finalize_sentinel();
-            const std::vector<uint32_t> fm = ml.build_first_match(bstart, blen);
+            const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
 
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "trail_lead=%u_tail=%u", lead, tail);
@@ -435,7 +441,7 @@ static void test_preceding_literal_runs_and_reverse() {
             MatchList ml;
             ml.push(bstart + ll, bstart + ll - 17u, 5u);
             ml.finalize_sentinel();
-            const std::vector<uint32_t> fm = ml.build_first_match(bstart, blen);
+            const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "prec_lit_pos0_ll=%u", ll);
             compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, nullptr, prices, bstart, blen, 0u);
@@ -452,7 +458,7 @@ static void test_preceding_literal_runs_and_reverse() {
             ml.push(bstart + 7u + ll, bstart + 7u + ll - 25u, 7u);
             ml.push(bstart + 14u + ll, bstart + 14u + ll - 1u, 3u);
             ml.finalize_sentinel();
-            const std::vector<uint32_t> fm = ml.build_first_match(bstart, blen);
+            const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "prec_lit_mid_ll=%u", ll);
             compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, nullptr, prices, bstart, blen, 1u);
@@ -477,10 +483,33 @@ static void test_preceding_literal_runs_and_reverse() {
         ml.finalize_sentinel();
         GuardedFlags flags(pos, 0xFFu);
         encode_dp_path(plan, 0u, flags, 0x40u);
-        const std::vector<uint32_t> fm = ml.build_first_match(bstart, pos);
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, pos);
         char lbl[48];
         std::snprintf(lbl, sizeof(lbl), "reverse_nseq=%u", nseq);
         compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, nullptr, prices, bstart, pos, 0u);
+    }
+
+    // 3d. Stretch literal-continuation contract: patched best_flags[0] = 0x80 (LIT_FROM_M=1, MATCH_FROM_L=0)
+    //     handles immediate match at pos 0 (lit_len=0), match at pos k>=1 (lit_len=k), and all-literal stretch.
+    for (uint32_t k : {0u, 1u, 31u, 32u, 33u}) {
+        const uint32_t bstart = 4096u;
+        const std::vector<PlannedMatch> plan = {{k, 6u}};
+        const uint32_t blen = k + 6u;
+        GuardedFlags flags(blen, 0xFFu);
+        encode_dp_path(plan, 0u, flags, 0x40u);
+        flags[0] = BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M; // exact stretch_started_in_lit patch
+        MatchList ml;
+        ml.push(bstart + k, bstart + k - 24u, 6u);
+        ml.finalize_sentinel();
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
+        char lbl[48];
+        std::snprintf(lbl, sizeof(lbl), "lit_cont_flag0_k=%u", k);
+        compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, nullptr, prices, bstart, blen, 0u);
+        bzs_sequence out[4]{};
+        bulatlz_traceback_zstd_ctx tb = make_tb_ctx(
+            flags.data(), fm.data(), ml.cur.data(), ml.pos.data(), ml.len.data(), nullptr, &prices, out, bstart, blen, 0u);
+        assert(call_traceback_checked(&tb) == 1u && out[0].lit_len == k && out[0].match_len == 6u && out[0].offset == 24u);
+        ++g_pass;
     }
 }
 
@@ -501,7 +530,7 @@ static void test_match_lengths_and_blk_tie_breaking() {
         MatchList ml;
         ml.push(bstart + 1u, bstart + 1u - 50u, len);
         ml.finalize_sentinel();
-        const std::vector<uint32_t> fm = ml.build_first_match(bstart, blen);
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
         // When len >= 5, even a cheaper slen=4 short_dist must be ignored!
         std::vector<uint32_t> sd(blen, 0u);
         sd[1] = pack_short_dist(4u, 1u);
@@ -560,7 +589,7 @@ static void test_match_lengths_and_blk_tie_breaking() {
         ml.push(bstart + 40u, bstart + 10u, 20u);
         ml.finalize_sentinel();
 
-        const std::vector<uint32_t> fm = ml.build_first_match(bstart, blen);
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
         compare_vs_c_ref("blk_tie_break_and_filter", flags.data(), fm.data(), ml, nullptr, p_tie, bstart, blen, 0u);
 
         // Also assert the exact chosen offsets explicitly
@@ -570,6 +599,26 @@ static void test_match_lengths_and_blk_tie_breaking() {
         assert(call_traceback_checked(&tb) == 4u);
         assert(out[0].offset == 20u && out[1].offset == 70u && out[2].offset == 180u && out[3].offset == 200u);
         ++g_pass;
+    }
+
+    // 4c. High uint16_t first_match indices: 16398..16399 (OUT_STRIDE boundary) & >32767 (proves movzx zero-extension)
+    for (uint32_t target_idx : {16398u, 40000u, 65534u}) {
+        const uint32_t bstart = 500u;
+        const uint32_t blen   = 8u;
+        GuardedFlags flags(blen, 0xFFu);
+        encode_dp_path({{2u, 6u}}, 0u, flags);
+        MatchList ml;
+        ml.cur.assign(target_idx, bstart + 1u);
+        ml.pos.assign(target_idx, bstart - 10u);
+        ml.len.assign(target_idx, 5u);
+        ml.push(bstart + 2u, bstart + 2u - 33u, 6u);
+        ml.finalize_sentinel();
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
+        assert(fm[2] == static_cast<uint16_t>(target_idx));
+        assert(fm[3] == static_cast<uint16_t>(target_idx + 1u));
+        char lbl[48];
+        std::snprintf(lbl, sizeof(lbl), "high_u16_fm_idx=%u", target_idx);
+        compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, nullptr, prices, bstart, blen, 0u);
     }
 }
 
@@ -625,7 +674,7 @@ static void test_short_dist_tie_breaking_and_null() {
     sd[31] = pack_short_dist(2u, 40u);                        // slen=2 < len=4        -> blk(15) wins
     sd[36] = pack_short_dist(4u, BULATLZ_HT3_SHORT_MAX_DIST); // 0 Pass 2, price 0xFFFF-> short(0x1FFFFFFF) wins
 
-    const std::vector<uint32_t> fm = ml.build_first_match(bstart, blen);
+    const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
     compare_vs_c_ref("short_dist_full_matrix", flags.data(), fm.data(), ml, sd.data(), prices, bstart, blen, 0u);
 
     std::vector<bzs_sequence> out(16u);
@@ -645,7 +694,7 @@ static void test_short_dist_tie_breaking_and_null() {
         encode_dp_path(splan, 2u, sflags);
         MatchList empty_ml;
         empty_ml.finalize_sentinel();
-        const std::vector<uint32_t> sfm = empty_ml.build_first_match(100u, sblen);
+        const std::vector<uint16_t> sfm = empty_ml.build_first_match(100u, sblen);
         std::vector<uint32_t> ssd(sblen, 0u);
         ssd[2] = pack_short_dist(3u, 7u);
         ssd[5] = pack_short_dist(4u, 19u);
@@ -664,7 +713,7 @@ static void test_short_dist_tie_breaking_and_null() {
         nml.push(208u, 170u, 5u);
         nml.push(215u, 100u, 34u);
         nml.finalize_sentinel();
-        const std::vector<uint32_t> nfm = nml.build_first_match(200u, nblen);
+        const std::vector<uint16_t> nfm = nml.build_first_match(200u, nblen);
         compare_vs_c_ref("null_short_dist_n4_n5", nflags.data(), nfm.data(), nml, nullptr, prices, 200u, nblen, 0u);
     }
 }
@@ -698,7 +747,7 @@ static void test_high_block_start_and_dist_clamp() {
         std::vector<uint32_t> sd(block_len, 0u);
         sd[53] = pack_short_dist(4u, 12u);
 
-        const std::vector<uint32_t> fm = ml.build_first_match(bstart, block_len);
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, block_len);
         char lbl[64];
         std::snprintf(lbl, sizeof(lbl), "high_bstart_0x%08X", bstart);
         compare_vs_c_ref(lbl, flags.data(), fm.data(), ml, sd.data(), prices, bstart, block_len, 1u);
@@ -719,7 +768,7 @@ static void test_high_block_start_and_dist_clamp() {
             ml.push(abs_p, 0u, 3u);                 // dist = abs_p >= 0xFFFFFFFD -> lz = 31
             ml.push(abs_p, abs_p - 0xFFFFFFFCu, 3u); // dist = 0xFFFFFFFC          -> lz = 32
             ml.finalize_sentinel();
-            const std::vector<uint32_t> fm = ml.build_first_match(abs_p, 3u);
+            const std::vector<uint16_t> fm = ml.build_first_match(abs_p, 3u);
 
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "dist_clamp_lz31_0x%08X_p%d", abs_p, prefer_31);
@@ -787,7 +836,7 @@ static void test_guard_pages_and_toxic_prefix() {
             ml.push(bstart + ll0, bstart + ll0 - 20u, 4u);
             ml.push(bstart + ll0 + 37u, bstart + ll0 + 37u - 40u, 6u);
             ml.finalize_sentinel();
-            const std::vector<uint32_t> fm = ml.build_first_match(bstart, blen);
+            const std::vector<uint16_t> fm = ml.build_first_match(bstart, blen);
             std::vector<uint32_t> sd(blen, 0u);
             sd[ll0] = pack_short_dist(4u, 3u);
 
@@ -797,14 +846,14 @@ static void test_guard_pages_and_toxic_prefix() {
             std::memcpy(f_lead - BULATLZ_BEST_DP_GUARD_PREFIX, src_fl.raw.data(), src_fl.raw.size());
             std::memcpy(f_tail - BULATLZ_BEST_DP_GUARD_PREFIX, src_fl.raw.data(), src_fl.raw.size());
 
-            uint32_t* const fm_p  = reinterpret_cast<uint32_t*>(g_fm.tail_aligned(blen * sizeof(uint32_t)));
+            uint16_t* const fm_p  = reinterpret_cast<uint16_t*>(g_fm.tail_aligned(blen * sizeof(uint16_t)));
             uint32_t* const cur_p = reinterpret_cast<uint32_t*>(g_cur.tail_aligned((ml.count() + 1u) * sizeof(uint32_t)));
             uint32_t* const pos_p = reinterpret_cast<uint32_t*>(g_pos.tail_aligned(ml.count() * sizeof(uint32_t)));
             uint32_t* const len_p = reinterpret_cast<uint32_t*>(g_len.tail_aligned(ml.count() * sizeof(uint32_t)));
             uint32_t* const sd_p  = reinterpret_cast<uint32_t*>(g_sd.tail_aligned(blen * sizeof(uint32_t)));
             bzs_sequence* const out_p = reinterpret_cast<bzs_sequence*>(g_out.tail_aligned(2u * sizeof(bzs_sequence)));
 
-            std::memcpy(fm_p, fm.data(), blen * sizeof(uint32_t));
+            std::memcpy(fm_p, fm.data(), blen * sizeof(uint16_t));
             std::memcpy(cur_p, ml.cur.data(), (ml.count() + 1u) * sizeof(uint32_t));
             std::memcpy(pos_p, ml.pos.data(), ml.count() * sizeof(uint32_t));
             std::memcpy(len_p, ml.len.data(), ml.count() * sizeof(uint32_t));
@@ -931,7 +980,7 @@ static void test_random_fuzz_vs_c_ref() {
 
         GuardedFlags flags(target_len, static_cast<uint8_t>(rng.u32()));
         assert(encode_dp_path(plan, tail_lits, flags, (trial & 2u) ? 0x40u : 0u) == target_len);
-        const std::vector<uint32_t> fm = ml.build_first_match(bstart, target_len);
+        const std::vector<uint16_t> fm = ml.build_first_match(bstart, target_len);
 
         char lbl[64];
         std::snprintf(lbl, sizeof(lbl), "fuzz_syn_%u_len=%u_sd=%d", trial, target_len, use_sd ? 1 : 0);
@@ -939,7 +988,7 @@ static void test_random_fuzz_vs_c_ref() {
                          prices, bstart, target_len, tail_lits != 0u ? 1u : 0u);
     }
 
-    // 8b. 32 real Pass 3 (pure k2..k5 & inline s3_k2..k5 with virtual-base matches + match_base) -> ASM vs C traceback
+    // 8b. 32 real Pass 3 (pure k2..k5 & inline s3_k2..k5 with local out_offset) -> ASM vs C traceback
     static constexpr bulatlz_opt_parser_zstd_kernel_fn kPure[4] = {
         &bulatlz_asm_opt_parser_zstd_k2_avx2, &bulatlz_asm_opt_parser_zstd_k3_avx2,
         &bulatlz_asm_opt_parser_zstd_k4_avx2, &bulatlz_asm_opt_parser_zstd_k5_avx2,
@@ -983,10 +1032,10 @@ static void test_random_fuzz_vs_c_ref() {
         }
         bulatlz_write_opt_parser_sentinels(strided.data(), nv);
 
-        // Split into 2 parser calls with virtual-base matches to exercise non-zero match_base
+        // Split into 2 parser slices reading directly from strided[] via local match_idx offset
         const uint32_t split = (n > 1u) ? (1u + rng.range(n - 1u)) : n;
         GuardedFlags flags(n, 0xFFu);
-        std::vector<uint32_t> fm(n, 0xDEADBEEFu);
+        std::vector<uint16_t> fm(n, 0xDEADu);
         std::vector<uint32_t> sd(n, 0u);
         std::vector<bulatlz_ht3_entry> ht3(bulatlz_ht3_entries(10u), bulatlz_ht3_entry{0u, 0u});
 
@@ -1004,17 +1053,8 @@ static void test_random_fuzz_vs_c_ref() {
         (void)fn(&ctx);
 
         if (split < n) {
-            const uint32_t mbase = ctx.match_idx;
-            const size_t   rem   = nv - mbase;
-            if (rem > 0u) {
-                std::memcpy(strided.data(), ml.cur.data() + mbase, rem * sizeof(uint32_t));
-                std::memcpy(strided.data() + BULATLZ_OUT_STRIDE_U32, ml.pos.data() + mbase, rem * sizeof(uint32_t));
-                std::memcpy(strided.data() + 2u * BULATLZ_OUT_STRIDE_U32, ml.len.data() + mbase, rem * sizeof(uint32_t));
-            }
-            bulatlz_write_opt_parser_sentinels(strided.data(), rem);
-            ctx.matches = reinterpret_cast<const uint32_t*>(
-                reinterpret_cast<uintptr_t>(strided.data()) - static_cast<uintptr_t>(mbase) * sizeof(uint32_t));
-            ctx.pos_start = split; ctx.pos_end = n; ctx.match_idx = mbase;
+            ctx.matches = strided.data();
+            ctx.pos_start = split; ctx.pos_end = n;
             ctx.best_flags = flags.data() + split; ctx.first_match = fm.data() + split;
             ctx.short_dist = use_s3 ? (sd.data() + split) : nullptr;
             (void)fn(&ctx);

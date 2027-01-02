@@ -1196,6 +1196,38 @@ void test_diagnostic_passes_and_telemetry() {
     verify_zstd_decompress(zdst.data(), zout_size, payload);
 #endif
 
+    // Zstd Pass 3 stretch-grid parity: on a single-block multi-stretch input (16 KiB = 4 x 4096 stretches),
+    // Pass 3 runs the exact same stretch-4096 DP & Variant B frontier as Pass 4 (identical estimated_cost & matches)
+    {
+        const std::vector<uint8_t> txt16 = make_text_like(16384u, 8231u);
+        const std::vector<uint8_t> rnd16 = make_random(16384u, 8232u);
+        for (uint32_t N : {3u, 4u, 5u}) {
+            bulatlz::Params sp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+            sp.min_match_len   = N;
+            sp.block_size      = 131072u;
+            sp.hash_bits       = 10u;
+
+            bulatlz::Stats t3{}, t4{}, r3{}, r4{};
+            std::vector<uint8_t> td(bulatlz::compress_bound(sp, txt16.size()));
+            std::vector<uint8_t> rd(bulatlz::compress_bound(sp, rnd16.size()));
+            size_t tsz = 0u, rsz = 0u;
+
+            sp.pass = BULATLZ_PASS_PARSE;
+            assert(bulatlz_compress(cctx.raw(), &sp, txt16.data(), txt16.size(), 0u, nullptr, 0u, nullptr, &t3) == BULATLZ_OK);
+            assert(bulatlz_compress(cctx.raw(), &sp, rnd16.data(), rnd16.size(), 0u, nullptr, 0u, nullptr, &r3) == BULATLZ_OK);
+
+            sp.pass = BULATLZ_PASS_ENCODE;
+            assert(cctx.compress(sp, txt16.data(), txt16.size(), td.data(), td.size(), tsz, &t4) == BULATLZ_OK);
+            assert(cctx.compress(sp, rnd16.data(), rnd16.size(), rd.data(), rd.size(), rsz, &r4) == BULATLZ_OK);
+
+            assert(t3.blocks == 1u && t3.positions == txt16.size() && t3.compressed_size == 0u);
+            assert(t3.literals == 0u && t3.match_tokens == 0u && t3.estimated_cost > 0u);
+            assert(t3.estimated_cost == t4.estimated_cost && t3.matches == t4.matches && t3.candidates == t4.candidates);
+            assert(r3.blocks == 1u && r3.positions == rnd16.size() && r3.estimated_cost == r4.estimated_cost);
+            assert(t3.estimated_cost < r3.estimated_cost && r3.estimated_cost <= rnd16.size() * 10u * 256u);
+        }
+    }
+
     // Switching back to DEFLATE Pass 4 on the same cctx remains bit-exact
     std::vector<uint8_t> dst2(dst.size());
     size_t               out_size2 = 0u;

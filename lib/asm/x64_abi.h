@@ -145,7 +145,7 @@ void bulatlz_asm_opt_mf_age_w32_avx2(uint8_t* table, uint64_t rows, uint32_t del
  * ============================================================================= */
 
 #define BULATLZ_PASS2_PREFETCH_DIST 64u
-#define BULATLZ_OUT_STRIDE_BYTES    ((size_t)16384u)
+#define BULATLZ_OUT_STRIDE_BYTES    ((size_t)65600u) /* 16400 u32; +64 B avoids 4K/64K set aliasing */
 #define BULATLZ_OUT_STRIDE_U32      (BULATLZ_OUT_STRIDE_BYTES / sizeof(uint32_t))
 
 /*
@@ -161,14 +161,15 @@ void bulatlz_asm_opt_mf_age_w32_avx2(uint8_t* table, uint64_t rows, uint32_t del
  *      `BULATLZ_PASS2_PREFETCH_DIST` valid readable offsets past `ncand` with `offset <= end - M`
  *      for in-bounds lookahead prefetch.
  *   3. `out` points to SoA output buffer of at least `3 * BULATLZ_OUT_STRIDE_BYTES` bytes
- *      (`out_cur` at +0, `out_match` at +16384 B, `out_len` at +32768 B), with `ncand + 1`
- *      writable slots (`ncand < BULATLZ_OUT_STRIDE_U32`).
+ *      (`out_cur` at +0, `out_match` at +BULATLZ_OUT_STRIDE_BYTES, `out_len` at
+ *      +2 * BULATLZ_OUT_STRIDE_BYTES), with `ncand + 1` writable slots before the end of
+ *      each plane.
  *   4. `min_match_len >= 1` and `max_match_len >= M`.
  */
 typedef struct bulatlz_pass2_ctx {
     const uint8_t*  src;           /* +0:  input data buffer */
     const uint32_t* cand;          /* +8:  SoA candidate buffer (match at +0, cur at +16384 B) */
-    uint32_t*       out;           /* +16: SoA match output (cur +0, match +16384 B, len +32768 B) */
+    uint32_t*       out;           /* +16: SoA match output (cur +0, match +OUT_STRIDE, len +2*OUT_STRIDE) */
     uint32_t        ncand;         /* +24: number of candidates in batch */
     uint32_t        end;           /* +28: logical end of src */
     uint32_t        max_match_len; /* +32: maximum match length (>= M) */
@@ -339,7 +340,7 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_prices, inv_m)       == 1280u,
  *   1. `src` may be a real or virtual base pointer (arbitrary `uintptr_t`, including 0 or
  *      wraparound modulo 2^64) such that `[src + pos_start .. src + pos_end)` resolves to readable
  *      memory.
- *   2. `matches` points to a 3-plane SoA buffer strided by `BULATLZ_OUT_STRIDE_BYTES` (16384 B):
+ *   2. `matches` points to a 3-plane SoA buffer strided by `BULATLZ_OUT_STRIDE_BYTES` (65600 B):
  *      `cur` at `+0`, `pos` at `+BULATLZ_OUT_STRIDE_BYTES`, `len` at `+2 * BULATLZ_OUT_STRIDE_BYTES`,
  *      sorted by non-decreasing `cur` (up to `BULATLZ_OUT_STRIDE_U32 - (K + 1)` valid matches).
  *      At entry, `match_idx` MUST point to the first entry with `cur[match_idx] >= pos_start`
@@ -384,7 +385,7 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_prices, inv_m)       == 1280u,
  */
 typedef struct bulatlz_opt_parser_ctx {
     const uint8_t*                   src;            /* +0:   input byte buffer */
-    const uint32_t*                  matches;        /* +8:   SoA matches (cur +0, pos +16384 B, len +32768 B) */
+    const uint32_t*                  matches;        /* +8:   SoA matches (cur +0, pos +OUT_STRIDE, len +2*OUT_STRIDE) */
     const bulatlz_opt_parser_prices* prices;         /* +16:  fixed price tables + inv_m (32-byte aligned) */
     uint64_t                         cost_base;      /* +24:  in/out accumulated renormalized base cost */
     uint32_t                         pos_start;      /* +32:  inclusive start position */
@@ -443,6 +444,8 @@ uint64_t bulatlz_asm_opt_parser_deflate_s3_k5_avx2(bulatlz_opt_parser_ctx* ctx);
 #define BULATLZ_OPT_ZSTD_MIN_LEN          3u
 #define BULATLZ_OPT_ZSTD_MAX_LEN          34u          /* Covers all 32 direct Zstd ML_Code 0..31 */
 #define BULATLZ_OPT_ZSTD_MAX_LL           128u         /* Clamped litlen table upper bound */
+#define BULATLZ_OPT_ZSTD_STRETCH_POS      4096u        /* L1D-resident Zstd DP/traceback stretch window */
+#define BULATLZ_OPT_ZSTD_STRETCH_FLAG_CAP (BULATLZ_OPT_ZSTD_STRETCH_POS + BULATLZ_OPT_ZSTD_MAX_LEN + 1u)
 #define BULATLZ_OPT_ZSTD_INF_STATE        0x40000000u  /* Unreachable scalar/delayed state (<< 5) */
 #define BULATLZ_BEST_DP_GUARD_PREFIX      32u          /* Readable guard bytes before best_flags[0] for 32B AVX2 traceback */
 #define BULATLZ_OPT_ZSTD_FLAG_LEN_MASK    ((uint8_t)0x1Fu) /* bits 0..4: (best_match_len - 3) in [0..31] */
@@ -502,15 +505,14 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, inv_m)        == 
  *      wraparound modulo 2^64) such that `[src + pos_start .. src + pos_end)` resolves to readable
  *      memory, and `prices` must be non-NULL (even for empty calls `pos_start >= pos_end`, since
  *      `.empty` reads `ll_prices[litlen]`).
- *   2. `matches` points to a 3-plane SoA buffer strided by `BULATLZ_OUT_STRIDE_BYTES` (16384 B):
+ *   2. `matches` points to a 3-plane SoA buffer strided by `BULATLZ_OUT_STRIDE_BYTES` (65600 B):
  *      `cur` at `+0`, `pos` at `+BULATLZ_OUT_STRIDE_BYTES`, `len` at `+2 * BULATLZ_OUT_STRIDE_BYTES`,
  *      sorted by non-decreasing `cur` (up to `BULATLZ_OUT_STRIDE_U32 - (K + 1)` valid matches),
  *      with `cur[match_idx] >= pos_start` at entry and at least `K + 1` sentinel entries
  *      (`BULATLZ_OPT_PARSER_SENTINEL_PAD = 8`) past the last valid match:
  *        `cur = UINT32_MAX`, `pos = UINT32_MAX - 1`, `len = 0`.
- *      `matches` may be a virtual base pointer shifted backward by `match_base * sizeof(uint32_t)`
- *      with `match_idx` initialized to `match_base`, so `first_match[]` directly records block-wide
- *      indices while all effective loads `[matches + match_idx * 4 + ...]` stay strictly in-bounds.
+ *      `match_idx` is always a local index in `[0 .. BULATLZ_OUT_STRIDE_U32 - 1]` (fits in
+ *      `uint16_t`), so `first_match[]` directly stores 16-bit local match indices.
  *   3. Every match `j` within `[pos_start .. pos_end)` (and up to `K` lookahead slots) MUST
  *      satisfy `pos[j] < cur[j]` (`dist >= 1`). Match lengths > 34 are clamped to 34;
  *      lengths < 3 are masked out automatically via `prices->inv_m`.
@@ -534,8 +536,8 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, inv_m)        == 
  *      of at least `pos_end - pos_start` entries:
  *        - each `best_flags[pos - pos_start]` receives:
  *          `(dp_M_cur & 31) | (match_from_lit << 5) | (from_M << 7)`.
- *        - each `first_match[pos - pos_start]` receives `match_idx` at entry to `pos` (first
- *          index with `cur >= pos`, or sentinel index).
+ *        - each `first_match[pos - pos_start]` receives `(uint16_t)match_idx` at entry to `pos`
+ *          (first index with `cur >= pos`, or sentinel index).
  *      Empty calls (`pos_start >= pos_end`) do not dereference `best_flags` or `first_match`.
  *   8. Additional preconditions for `s3` kernels (`bulatlz_asm_opt_parser_zstd_s3_k{2,3,4,5}_avx2`;
  *      ignored by pure `k{2,3,4,5}` kernels) when `pos_start < pos_end`:
@@ -558,7 +560,7 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, inv_m)        == 
  */
 typedef struct bulatlz_opt_parser_zstd_ctx {
     const uint8_t*                        src;            /* +0:   input byte buffer */
-    const uint32_t*                       matches;        /* +8:   SoA matches (cur +0, pos +16384 B, len +32768 B) */
+    const uint32_t*                       matches;        /* +8:   SoA matches (cur +0, pos +OUT_STRIDE, len +2*OUT_STRIDE) */
     const bulatlz_opt_parser_zstd_prices* prices;         /* +16:  fixed 4-alphabet price tables + inv_m (32-byte aligned) */
     uint64_t                              cost_base;      /* +24:  in/out accumulated renormalized base cost */
     uint32_t                              pos_start;      /* +32:  inclusive start position */
@@ -575,7 +577,7 @@ typedef struct bulatlz_opt_parser_zstd_ctx {
     uint32_t*                             short_dist;     /* +208: s3 only: out packed (short_len << 29) | dist (0 = invalid) */
     uint32_t                              ht3_shift;      /* +216: s3 only: 32 - ht3_bits in [8 .. 31] */
     uint32_t                              _pad;           /* +220: explicit alignment padding */
-    uint32_t*                             first_match;    /* +224: out: first_match[pos_end - pos_start] (entry match_idx) */
+    uint16_t*                             first_match;    /* +224: out: first_match[pos_end - pos_start] (entry match_idx) */
 } bulatlz_opt_parser_zstd_ctx;
 
 BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_zstd_ctx) == 232u, "bulatlz_opt_parser_zstd_ctx size mismatch with lib/asm/x64_abi.inc");
@@ -642,7 +644,7 @@ struct bzs_sequence;
  */
 typedef struct bulatlz_traceback_zstd_ctx {
     const uint8_t*                        best_flags;    /* +0:  best_flags[0..block_len] with 32B guard prefix */
-    const uint32_t*                       first_match;   /* +8:  first_match[0..block_len-1] */
+    const uint16_t*                       first_match;   /* +8:  first_match[0..block_len-1] (uint16_t local index) */
     const uint32_t*                       blk_cur;       /* +16: SoA match cur[] with UINT32_MAX sentinel */
     const uint32_t*                       blk_pos;       /* +24: SoA match pos[] */
     const uint32_t*                       blk_len;       /* +32: SoA match len[] */

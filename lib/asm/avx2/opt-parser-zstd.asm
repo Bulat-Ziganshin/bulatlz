@@ -34,7 +34,7 @@
 ;   - Scalar 2-state literal track (dp_L in r5, litlen in r6 clamped to 128) handles
 ;     arbitrary negative diff_ll[litlen] natively and exact free trailing literals.
 ;   - Writes 1-byte best_flags[pos] = (dp_M & 31) | (match_from_lit << 5) | (from_M << 7)
-;     and 4-byte first_match[pos] = match_idx at step entry for O(1) AVX2 traceback.
+;     and 2-byte first_match[pos] = (uint16_t)match_idx at step entry for O(1) AVX2 traceback.
 ;   - 2x-unrolled hot loop (zero vmovdqa swaps) with exact min_true renormalization
 ;     every OPT_PARSER_RENORM_CHUNK (4096) positions preserving dp_L >= ll_prices[litlen].
 ; =============================================================================
@@ -69,7 +69,7 @@ INIT_YMM avx2
 ;   r7  = matches (const uint32_t*: cur +0, pos +OUT_STRIDE, len +2*OUT_STRIDE)
 ;   r8  = prices (const OptParserZstdPrices*, including inv_m at +2336, row 0 at +2592)
 ;   r9  = 0 (constant for cmovae/cmova/cmovz)
-;   r10 = first_match - (pos_start + 1)*4 (so [r10 + r0*4] writes first_match[cur_pos - pos_start])
+;   r10 = first_match - (pos_start + 1)*2 (so [r10 + r0*2] writes first_match[cur_pos - pos_start])
 ;   r11 = src - 1 (so [r11 + r0] reads src[cur_pos])
 ;   r12 = best_flags - (pos_start + 1) (so [r12 + r0] writes best_flags[cur_pos - pos_start])
 ;   r13 = ht3 (bulatlz_ht3_entry*, 8B/slot {pos_p1, data4}, USE_S3=1 only)
@@ -189,7 +189,7 @@ INIT_YMM avx2
 ;   %10 = DO_PREFETCH for s3 (1 in .loop, 0 in .tail)
 ; On exit: new (dp_e0, dp_o0, dp_e1, dp_o1) live in (m%4, m%3, m%6, m%5) and r0d += 1.
 %macro OPT_ZSTD_DP_STEP 10
-    mov     dword [r10 + r0*4], r1d                 ; first_match[cur_pos - pos_start] = match_idx
+    mov     word [r10 + r0*2], r1w                  ; first_match[cur_pos - pos_start] = (uint16_t)match_idx
     mov     r2, r1                                  ; next_idx = match_idx
 %assign _slot 0
 %rep %2
@@ -387,15 +387,16 @@ cglobal %1, 1, 13, 16, -48, ctx
     mov     r7,  [r0 + OptParserZstdCtx.matches]    ; cur +0, pos +OUT_STRIDE, len +2*OUT_STRIDE
     mov     r8,  [r0 + OptParserZstdCtx.prices]     ; prices + inv_m
     xor     r9d, r9d                                ; const 0
-    lea     r4,  [r1*4 + 4]                         ; (uint64_t)(pos_start + 1) * 4 (r1 zero-extended)
+    lea     r4,  [r1*2 + 2]                         ; (uint64_t)(pos_start + 1) * 2 (r1 zero-extended)
     mov     r10, [r0 + OptParserZstdCtx.first_match]
-    sub     r10, r4                                 ; first_match - (pos_start + 1) * 4
+    sub     r10, r4                                 ; first_match - (pos_start + 1) * 2
     mov     r11, [r0 + OptParserZstdCtx.src]
     dec     r11                                     ; src - 1 so [r11 + r0] == src[pos]
     mov     r12, [r0 + OptParserZstdCtx.best_flags]
     sub     r12, r1                                 ; best_flags - pos_start (r1 zero-extended)
     dec     r12                                     ; best_flags - (pos_start + 1)
 %if (%3) != 0
+    add     r4,  r4                                 ; (uint64_t)(pos_start + 1) * 4
     mov     r13, [r0 + OptParserZstdCtx.ht3]
     mov     r14, [r0 + OptParserZstdCtx.short_dist]
     sub     r14, r4                                 ; short_dist - (pos_start + 1) * 4

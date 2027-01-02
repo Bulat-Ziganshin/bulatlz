@@ -1790,7 +1790,7 @@ bool run_verification_suite() {
                         }
                         bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1024u, 0u), bf_v(1024u, 0u);
-                        std::vector<uint32_t> fm_ref(1024u, 0xCAFEBABEu), fm_v(1024u, 0xDEADBEEFu);
+                        std::vector<uint16_t> fm_ref(1024u, 0xCAFEu), fm_v(1024u, 0xDEADu);
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
                         zcr.src = raw_slice.data(); zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 2048u; zcr.pos_end = 3072u;
@@ -1965,7 +1965,7 @@ bool run_verification_suite() {
                         }
                         bulatlz_init_opt_parser_zstd_inv_m(&zprices);
                         std::vector<uint8_t> bf_ref(1536u, 0u), bf_v(1536u, 0u);
-                        std::vector<uint32_t> fm_ref(1536u, 0xCAFEBABEu), fm_v(1536u, 0xDEADBEEFu);
+                        std::vector<uint16_t> fm_ref(1536u, 0xCAFEu), fm_v(1536u, 0xDEADu);
                         bulatlz_opt_parser_zstd_ctx zcr{}, zcv{};
                         zcr.src = low_mem; zcr.matches = out_ref.u32();
                         zcr.prices = &zprices; zcr.pos_start = 1024u; zcr.pos_end = 2560u;

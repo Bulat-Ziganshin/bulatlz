@@ -21,7 +21,7 @@
 ;     [src + matchpos + M - 1] at distance PASS2_PREFETCH_DIST (64 candidates).
 ;   - Branchless M-byte AVX2 comparison (inc + tzcnt + jc .slow).
 ;   - Branchless Pareto filter writing SoA output arrays (out_cur, out_match,
-;     out_len at stride OUT_STRIDE = 16384 B) and advancing count via `adc k, 0`.
+;     out_len at stride OUT_STRIDE = 65600 B) and advancing count via `adc k, 0`.
 ;   - Handles arbitrary (including odd) ncand via a 1-candidate .tail path.
 ; =============================================================================
 

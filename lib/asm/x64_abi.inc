@@ -104,7 +104,7 @@ endstruc
 %ifndef PASS2_PREFETCH_DIST
     %define PASS2_PREFETCH_DIST 64   ; Pass 2 prefetch distance (candidates)
 %endif
-%define OUT_STRIDE 16384             ; out_match[] = out_cur[] + 16384, out_len[] = +32768
+%define OUT_STRIDE 65600             ; 16400 u32 (+64 B avoids 4K/64K aliasing); out_match at +OUT_STRIDE, out_len at +2*OUT_STRIDE
 
 ; Context struct for Pass 2 SoA candidate verifier & Pareto filter (48 bytes).
 ; Zero overrun bytes past `end` are read provided every candidate satisfies
@@ -234,7 +234,7 @@ struc OptParserZstdCtx
     .short_dist:     resq 1    ; +208 (s3 only: out packed (short_len << 29) | dist)
     .ht3_shift:      resd 1    ; +216 (s3 only: 32 - ht3_bits in [8..31])
     ._pad:           resd 1    ; +220
-    .first_match:    resq 1    ; +224 (out: first_match[pos_end - pos_start], entry match_idx)
+    .first_match:    resq 1    ; +224 (out: uint16_t first_match[pos_end - pos_start], entry match_idx)
 endstruc
 
 %if OptParserZstdCtx_size != 232
@@ -249,7 +249,7 @@ endstruc
 ; Context struct for AVX2 Zstd backward traceback (88 bytes).
 struc TracebackZstdCtx
     .best_flags:     resq 1    ; +0   (best_flags[0..block_len] with 32B guard prefix)
-    .first_match:    resq 1    ; +8   (first_match[0..block_len-1])
+    .first_match:    resq 1    ; +8   (const uint16_t* first_match[0..block_len-1])
     .blk_cur:        resq 1    ; +16  (SoA match cur[] with UINT32_MAX sentinel)
     .blk_pos:        resq 1    ; +24  (SoA match pos[])
     .blk_len:        resq 1    ; +32  (SoA match len[])

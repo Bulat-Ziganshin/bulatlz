@@ -459,7 +459,12 @@ static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          
                       : p->block_size;
 
     if (p->pass >= 3u) {
-        const size_t need_dp = (size_t)max_blk_len + 1u;
+        const size_t zstd_stretch = (size_t)((max_blk_len < BULATLZ_OPT_ZSTD_STRETCH_POS)
+                                                 ? max_blk_len
+                                                 : BULATLZ_OPT_ZSTD_STRETCH_POS);
+        const size_t need_dp      = (codec == BULATLZ_CODEC_ZSTD)
+                                        ? (zstd_stretch + BULATLZ_OPT_ZSTD_MAX_LEN + 1u)
+                                        : ((size_t)max_blk_len + 1u);
         if (need_dp > ws->best_dp_cap) {
             uint8_t* raw;
             if (need_dp > SIZE_MAX - (size_t)BULATLZ_BEST_DP_GUARD_PREFIX) {
@@ -476,25 +481,28 @@ static bulatlz_status pipeline_prepare_workspace(bulatlz_mf_workspace*          
             ws->best_dp_bytes = raw + BULATLZ_BEST_DP_GUARD_PREFIX;
             ws->best_dp_cap   = need_dp;
         }
-        if (codec == BULATLZ_CODEC_ZSTD && (size_t)max_blk_len > ws->first_match_cap) {
-            uint32_t* fm = (uint32_t*)realloc(ws->first_match, (size_t)max_blk_len * sizeof(uint32_t));
+        if (codec == BULATLZ_CODEC_ZSTD && zstd_stretch > ws->first_match_cap) {
+            uint16_t* fm = (uint16_t*)realloc(ws->first_match, zstd_stretch * sizeof(uint16_t));
             if (fm == NULL) {
                 ws->last_error = "heap allocation failed";
                 return BULATLZ_ERR_NOMEM;
             }
             ws->first_match     = fm;
-            ws->first_match_cap = (size_t)max_blk_len;
+            ws->first_match_cap = zstd_stretch;
         }
     }
 
     if (p->ht3_bytes > 0u && max_blk_len > 0u) {
-        st = pipeline_prepare_ht3(ws, p, max_blk_len);
+        const uint32_t sd_cap = (codec == BULATLZ_CODEC_ZSTD && max_blk_len > BULATLZ_OPT_ZSTD_STRETCH_POS)
+                                    ? BULATLZ_OPT_ZSTD_STRETCH_POS
+                                    : max_blk_len;
+        st = pipeline_prepare_ht3(ws, p, sd_cap);
         if (st != BULATLZ_OK) {
             return st;
         }
     }
 
-    if (p->pass >= 4u) {
+    if (p->pass >= 4u && codec != BULATLZ_CODEC_ZSTD) {
         const size_t est_matches = (size_t)max_blk_len * 2u;
         if (ws->blk_matches.cap < est_matches) {
             if (!bulatlz_match_buf_reserve(&ws->blk_matches, est_matches)) {
@@ -536,12 +544,12 @@ static void pipeline_init_stream(bulatlz_mf_workspace*          ws,
 
 #ifdef BULATLZ_HAS_ASM
 
-static void ht3_warmup_range(bulatlz_ht3_entry* ht3,
-                             uint32_t           ht3_shift,
-                             const uint8_t*     real_buf,
-                             uint32_t           buf_logical_start,
-                             uint32_t           start_pos,
-                             uint32_t           end_pos) {
+void bulatlz_ht3_warmup_range(bulatlz_ht3_entry* ht3,
+                              uint32_t           ht3_shift,
+                              const uint8_t*     real_buf,
+                              uint32_t           buf_logical_start,
+                              uint32_t           start_pos,
+                              uint32_t           end_pos) {
     uint32_t pos;
     for (pos = start_pos; pos < end_pos; ++pos) {
         uint32_t cur4;
@@ -581,7 +589,7 @@ static void pipeline_sync_ht3(bulatlz_mf_workspace*          ws,
             if ((uint64_t)(ht3_pfx_end - warmup_start) > warmup_cap) {
                 warmup_start = (uint32_t)((uint64_t)ht3_pfx_end - warmup_cap);
             }
-            ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, warmup_start, ht3_pfx_end);
+            bulatlz_ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, warmup_start, ht3_pfx_end);
             bulatlz_ws_mark_ht3_dirty(ws);
         }
         ws->stream.ht3_prev_hashed_end = ht3_pfx_end;
@@ -590,7 +598,7 @@ static void pipeline_sync_ht3(bulatlz_mf_workspace*          ws,
                                        ? ws->stream.ht3_prev_hashed_end
                                        : plan->buf_logical_start;
         if (ins_start < ht3_pfx_end) {
-            ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
+            bulatlz_ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
             bulatlz_ws_mark_ht3_dirty(ws);
             ws->stream.ht3_prev_hashed_end = ht3_pfx_end;
         }
@@ -611,7 +619,7 @@ static void pipeline_sync_ht3(bulatlz_mf_workspace*          ws,
             }
         }
         if (ins_start < ht3_pfx_end) {
-            ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
+            bulatlz_ht3_warmup_range(ht3, ht3_shift, plan->real_buf, plan->buf_logical_start, ins_start, ht3_pfx_end);
             bulatlz_ws_mark_ht3_dirty(ws);
             ws->stream.ht3_prev_hashed_end = ht3_pfx_end;
         } else {
@@ -871,9 +879,8 @@ bulatlz_status bulatlz_pipeline_compress_chunk(bulatlz_mf_workspace*    ws,
                 }
             }
         }
-        if (run_pass3) {
+        if (run_pass3 && ops->run_chunk_blocks == NULL) {
             bulatlz_match_buf_clear(&ws->blk_matches);
-            ws->batch_match_base = 0u;
         }
 
         bulatlz_mf_runner_init(&runner, ws, &p, &plan, src_size, src_overrun, is_final);
@@ -900,58 +907,64 @@ bulatlz_status bulatlz_pipeline_compress_chunk(bulatlz_mf_workspace*    ws,
             }
             ops->init_parser(ws, pipe, &p, &plan, &runner);
 
-            /* Edge case: block_size == 1 without prefix ends block 0 at pos 1 before Pass 1 starts at pos 1. */
-            if (blk.next_block_end <= runner.start) {
-                uint64_t block_cost;
-                bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);
-                ws->batch_match_base = run_pass4 ? (uint32_t)ws->blk_matches.size : 0u;
-                block_cost     = ops->run_parser_step(ws, pipe, blk.parsed_pos, blk.next_block_end, blk.block_start);
-                blk.parsed_pos = blk.next_block_end;
-                st             = pipeline_finish_block(ws, ops, pipe, &blk, block_cost);
+            if (ops->run_chunk_blocks != NULL) {
+                st = ops->run_chunk_blocks(ws, pipe, &blk, &mf_stats);
                 if (st != BULATLZ_OK) {
                     bulatlz_mf_workspace_reset_stream(ws);
                     return st;
                 }
-            }
-
-            cur = runner.start;
-            while (cur < runner.limit) {
-                const uint32_t batch_limit = (runner.limit < blk.next_block_end)
-                                                 ? runner.limit
-                                                 : blk.next_block_end;
-                uint64_t       block_cost;
-
-                st = bulatlz_mf_run_batch(&runner, &cur, batch_limit, true, run_pass4, true, &mf_stats);
-                if (st != BULATLZ_OK) {
-                    bulatlz_mf_workspace_reset_stream(ws);
-                    return st;
-                }
-
-                block_cost     = ops->run_parser_step(ws, pipe, blk.parsed_pos, cur, blk.block_start);
-                blk.parsed_pos = cur;
-
-                if (blk.parsed_pos == blk.next_block_end) {
-                    st = pipeline_finish_block(ws, ops, pipe, &blk, block_cost);
-                    if (st != BULATLZ_OK) {
-                        bulatlz_mf_workspace_reset_stream(ws);
-                        return st;
-                    }
-                }
-            }
-
-            /* Literal-only tail covering [parsed_pos .. logical_end) */
-            if (blk.parsed_pos < runner.logical_end) {
-                bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);
-                while (blk.parsed_pos < runner.logical_end) {
+            } else {
+                /* Edge case: block_size == 1 without prefix ends block 0 at pos 1 before Pass 1 starts at pos 1. */
+                if (blk.next_block_end <= runner.start) {
                     uint64_t block_cost;
-                    ws->batch_match_base = run_pass4 ? (uint32_t)ws->blk_matches.size : 0u;
-                    block_cost =
-                        ops->run_parser_step(ws, pipe, blk.parsed_pos, blk.next_block_end, blk.block_start);
+                    bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);
+                    block_cost     = ops->run_parser_step(ws, pipe, blk.parsed_pos, blk.next_block_end, blk.block_start);
                     blk.parsed_pos = blk.next_block_end;
                     st             = pipeline_finish_block(ws, ops, pipe, &blk, block_cost);
                     if (st != BULATLZ_OK) {
                         bulatlz_mf_workspace_reset_stream(ws);
                         return st;
+                    }
+                }
+
+                cur = runner.start;
+                while (cur < runner.limit) {
+                    const uint32_t batch_limit = (runner.limit < blk.next_block_end)
+                                                     ? runner.limit
+                                                     : blk.next_block_end;
+                    uint64_t       block_cost;
+
+                    st = bulatlz_mf_run_batch(&runner, &cur, batch_limit, true, run_pass4, true, 0u, NULL, &mf_stats);
+                    if (st != BULATLZ_OK) {
+                        bulatlz_mf_workspace_reset_stream(ws);
+                        return st;
+                    }
+
+                    block_cost     = ops->run_parser_step(ws, pipe, blk.parsed_pos, cur, blk.block_start);
+                    blk.parsed_pos = cur;
+
+                    if (blk.parsed_pos == blk.next_block_end) {
+                        st = pipeline_finish_block(ws, ops, pipe, &blk, block_cost);
+                        if (st != BULATLZ_OK) {
+                            bulatlz_mf_workspace_reset_stream(ws);
+                            return st;
+                        }
+                    }
+                }
+
+                /* Literal-only tail covering [parsed_pos .. logical_end) */
+                if (blk.parsed_pos < runner.logical_end) {
+                    bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);
+                    while (blk.parsed_pos < runner.logical_end) {
+                        uint64_t block_cost;
+                        block_cost =
+                            ops->run_parser_step(ws, pipe, blk.parsed_pos, blk.next_block_end, blk.block_start);
+                        blk.parsed_pos = blk.next_block_end;
+                        st             = pipeline_finish_block(ws, ops, pipe, &blk, block_cost);
+                        if (st != BULATLZ_OK) {
+                            bulatlz_mf_workspace_reset_stream(ws);
+                            return st;
+                        }
                     }
                 }
             }

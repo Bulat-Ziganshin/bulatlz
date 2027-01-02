@@ -686,6 +686,7 @@ static const bulatlz_codec_ops k_deflate_ops = {
     &deflate_finish_empty,
     &deflate_begin_chunk,
     &deflate_init_parser,
+    NULL, /* run_chunk_blocks: DEFLATE uses the common whole-block driver */
     &deflate_run_parser_step,
     &deflate_finish_block,
     &deflate_reset_parser_block,

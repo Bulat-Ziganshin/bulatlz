@@ -859,7 +859,7 @@ static void test_renormalization_and_streaming() {
         check_case(label, src.data(), 0u, n, ma, nv, prices, 4u);
     }
 
-    // Exact OUT_STRIDE capacity boundary: 4088 (SENTINEL_PAD=8) and 4096-(K+1) flush against +16384B pos plane
+    // Exact OUT_STRIDE capacity boundary: 16400-(K+1) valid matches + (K+1) sentinels flush against +65600B pos plane
     {
         constexpr uint32_t kCapN = 4500u;
         std::vector<uint8_t> src(kCapN);
@@ -871,7 +871,7 @@ static void test_renormalization_and_streaming() {
             const size_t max_valid    = BULATLZ_OUT_STRIDE_U32 - sentinel_pad;
             MatchArrays  ma;
             for (size_t i = 0u; i < max_valid; ++i) {
-                const uint32_t p    = 32u + static_cast<uint32_t>(i);
+                const uint32_t p    = 32u + static_cast<uint32_t>(i / 4u);
                 const uint32_t dist = 1u + static_cast<uint32_t>(i % 31u);
                 const uint32_t len  = 4u + static_cast<uint32_t>(i % 29u);
                 ma.push(p, p - dist, len);

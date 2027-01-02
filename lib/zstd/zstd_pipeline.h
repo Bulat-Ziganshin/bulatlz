@@ -97,6 +97,21 @@ static inline void bulatlz_reset_opt_parser_zstd_block(bulatlz_opt_parser_zstd_c
     }
 }
 
+static inline void bulatlz_reset_opt_parser_zstd_lit_cont(bulatlz_opt_parser_zstd_ctx*          ctx,
+                                                          const bulatlz_opt_parser_zstd_prices* prices,
+                                                          uint32_t                              litlen) {
+    uint32_t i = 0u;
+    ctx->cost_base = 0u;
+    ctx->dp_M_cur  = BULATLZ_OPT_ZSTD_INF_STATE;
+    ctx->dp_M_p1   = BULATLZ_OPT_ZSTD_INF_STATE;
+    ctx->litlen    = (litlen <= BULATLZ_OPT_ZSTD_MAX_LL) ? litlen : BULATLZ_OPT_ZSTD_MAX_LL;
+    ctx->dp_L      = prices->ll_prices[ctx->litlen];
+    ctx->dp[0]     = BULATLZ_OPT_ZSTD_INF_STATE; /* dp_M[2] */
+    for (i = 1u; i < 32u; ++i) {
+        ctx->dp[i] = BULATLZ_OPT_PARSER_INF32;
+    }
+}
+
 /*
  * Per-block smoothed frequency model rebuilding `bulatlz_opt_parser_zstd_prices` between blocks.
  * Bit-exact with `lz::engine::ZstdPriceModel` using `freq_divisor = 2.0`.

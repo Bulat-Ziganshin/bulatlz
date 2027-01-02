@@ -570,6 +570,8 @@ bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
                                     bool                     run_pass2,
                                     bool                     record_matches,
                                     bool                     write_sentinels,
+                                    uint32_t                 out_offset,
+                                    uint32_t*                out_nout,
                                     bulatlz_mf_stats*        stats) {
     bulatlz_mf_workspace* const          ws         = r->ws;
     const bulatlz_resolved_params* const p          = r->params;
@@ -582,11 +584,13 @@ bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
     size_t                               n;
     size_t                               nout = 0u;
 
-    ws->batch_match_base = record_matches ? (uint32_t)ws->blk_matches.size : 0u;
+    if (out_nout != NULL) {
+        *out_nout = 0u;
+    }
 
     if (pos0 >= batch_end) {
         if (write_sentinels) {
-            bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), 0u);
+            bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches) + out_offset, 0u);
         }
         return BULATLZ_OK;
     }
@@ -632,7 +636,7 @@ bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
 
     if (run_pass2 && n > 0u) {
         uint32_t* const cm        = bulatlz_aligned_buf_u32(&ws->candidates);
-        uint32_t* const out_cur   = bulatlz_aligned_buf_u32(&ws->matches);
+        uint32_t* const out_cur   = bulatlz_aligned_buf_u32(&ws->matches) + out_offset;
         uint32_t* const out_match = out_cur + BULATLZ_OUT_STRIDE_U32;
         uint32_t* const out_len   = out_cur + 2u * BULATLZ_OUT_STRIDE_U32;
 
@@ -673,9 +677,36 @@ bulatlz_status bulatlz_mf_run_batch(const bulatlz_mf_runner* r,
     }
 
     if (write_sentinels) {
-        bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches), nout);
+        bulatlz_write_opt_parser_sentinels(bulatlz_aligned_buf_u32(&ws->matches) + out_offset, nout);
+    }
+    if (out_nout != NULL) {
+        *out_nout = (uint32_t)nout;
     }
     return BULATLZ_OK;
+}
+
+void bulatlz_mf_skip_insert(const bulatlz_mf_runner* r,
+                            uint32_t*                cur,
+                            uint32_t                 target) {
+    uint32_t pos = *cur;
+    uint32_t ins_end;
+
+    if (pos >= target) {
+        return;
+    }
+    ins_end = r->is_final ? target : mf_min_u32(target, r->genuine_end);
+    if (pos < ins_end) {
+        const uint32_t bulk_end = mf_min_u32(ins_end, r->asm_p1_end);
+        if (pos < bulk_end) {
+            pass1_run_insert(r->ws, r->params, r->src_virt_base, pos, bulk_end);
+            pos = bulk_end;
+        }
+        if (pos < ins_end) {
+            pass1_insert_tail_c(r->ws, r->params, r->real_buf, r->buf_logical_start,
+                                r->logical_end, pos, ins_end);
+        }
+    }
+    *cur = target;
 }
 
 void bulatlz_mf_run_pass1_or_pass2(const bulatlz_mf_runner* r,
@@ -683,7 +714,7 @@ void bulatlz_mf_run_pass1_or_pass2(const bulatlz_mf_runner* r,
                                    bulatlz_mf_stats*        stats) {
     uint32_t cur = r->start;
     while (cur < r->limit) {
-        (void)bulatlz_mf_run_batch(r, &cur, r->limit, run_pass2, false, false, stats);
+        (void)bulatlz_mf_run_batch(r, &cur, r->limit, run_pass2, false, false, 0u, NULL, stats);
     }
 }
 

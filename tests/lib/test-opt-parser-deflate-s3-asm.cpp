@@ -834,14 +834,14 @@ static void test_streaming_and_virtual_base() {
                 ++g_pass;
             }
         }
-        // Exact OUT_STRIDE capacity boundary: 4096-(K+1) valid matches + (K+1) sentinels
+        // Exact OUT_STRIDE capacity boundary: 16400-(K+1) valid matches + (K+1) sentinels flush against +65600B pos plane
         for (const KernelEntry& ke : kS3Kernels) {
             const size_t sentinel_pad = static_cast<size_t>(ke.K) + 1u;
             const size_t max_valid    = BULATLZ_OUT_STRIDE_U32 - sentinel_pad;
             constexpr uint32_t kCapN  = 4500u;
             MatchArrays cap_ma;
             for (size_t i = 0u; i < max_valid; ++i) {
-                const uint32_t p = 32u + static_cast<uint32_t>(i);
+                const uint32_t p = 32u + static_cast<uint32_t>(i / 4u);
                 cap_ma.push(p, p - (1u + static_cast<uint32_t>(i % 31u)), 4u + static_cast<uint32_t>(i % 29u));
             }
             StridedMatchBuf cap_smb; cap_smb.pack(cap_ma, 0u, max_valid, sentinel_pad);

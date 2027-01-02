@@ -641,6 +641,8 @@ if(BULATLZ_BUILD_TESTS)
     if(TARGET bulatlz_asm AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/test-opt-parser-zstd-asm.cpp")
         add_executable(test-opt-parser-zstd-asm
             tests/lib/test-opt-parser-zstd-asm.cpp
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/common/mf_runner.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/common/pipeline_common.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/lib/zstd/zstd_pipeline.c"
         )
         target_include_directories(test-opt-parser-zstd-asm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -658,6 +660,8 @@ if(BULATLZ_BUILD_TESTS)
     if(TARGET bulatlz_asm AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/test-opt-parser-zstd-s3-asm.cpp")
         add_executable(test-opt-parser-zstd-s3-asm
             tests/lib/test-opt-parser-zstd-s3-asm.cpp
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/common/mf_runner.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/common/pipeline_common.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/lib/zstd/zstd_pipeline.c"
         )
         target_include_directories(test-opt-parser-zstd-s3-asm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -675,6 +679,8 @@ if(BULATLZ_BUILD_TESTS)
     if(TARGET bulatlz_asm AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lib/test-opt-traceback-zstd-asm.cpp")
         add_executable(test-opt-traceback-zstd-asm
             tests/lib/test-opt-traceback-zstd-asm.cpp
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/common/mf_runner.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lib/common/pipeline_common.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/lib/zstd/zstd_pipeline.c"
         )
         target_include_directories(test-opt-traceback-zstd-asm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

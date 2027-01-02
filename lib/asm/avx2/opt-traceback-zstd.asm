@@ -54,7 +54,7 @@ INIT_YMM avx2
 ;   r0  = cur (current position in [0 .. block_len], uint64_t zero-extended)
 ;   r1  = seq_ptr (struct bzs_sequence*, advances +12 per match)
 ;   r2  = best_flags (const uint8_t*, 32B readable guard prefix before [0])
-;   r3  = first_match (const uint32_t*)
+;   r3  = first_match (const uint16_t*)
 ;   r4  = blk_cur (const uint32_t*, UINT32_MAX sentinel at end)
 ;   r5  = blk_pos (const uint32_t*)
 ;   r6  = blk_len (const uint32_t*)
@@ -138,7 +138,7 @@ ALIGN 32
     sub     dword [rsp + 20], r8d                       ; lits -= len
 
     ; 2. Recover best offset from blk_matches starting at first_match[cur]
-    mov     r9d,  dword [r3 + r0*4]                     ; r9 = idx = first_match[cur] (zero-extended)
+    movzx   r9d,  word [r3 + r0*2]                      ; r9 = idx = first_match[cur] (zero-extended)
     mov     r10d, dword [rsp + 16]                      ; block_start
     add     r10d, r0d                                   ; r10 = abs_pos = block_start + cur
     mov     r11d, 0x10000                               ; best_price = sentinel (> max uint16_t)

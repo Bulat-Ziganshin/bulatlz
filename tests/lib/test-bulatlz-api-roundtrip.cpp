@@ -4,11 +4,12 @@
 // Public C++11 API round-trip, context reuse, level preset, and checksum tests (strictly isolated to include/).
 // Test index:
 //   - test_deflate_roundtrip_and_matrix        : empty, M=32/64 boundary sizes, block=1/16, RLE/random, N*W*M*K matrix
-//   - test_zstd_roundtrip_and_matrix           : empty (9 B frame), short sizes, dict<block, RLE/random, N*W*M*K parity
+//   - test_zstd_roundtrip_and_matrix           : empty (9 B frame), short sizes, dict<block, RLE/random, N*W*M*K parity,
+//                                                stretch-4096 boundaries, Variant B crossing matches, lit-continuation & 12,552-match early flush
 //   - test_zstd_content_checksum               : XXH64 checksum frame layout, corruption detection, tight dst_cap
 //   - test_zero_init_defaults_and_level_roundtrip: zero-init resolution, 512 B/16 B empty-level tables, levels 8..15 & ht3 downsizing round-trip
 //   - test_cctx_reuse_and_error_recovery       : DEFLATE & Zstd reuse, mid-stream/tail DST_TOO_SMALL recovery,
-//                                                cross-codec workspace reuse, incremental hashtable & ht3 buffer zeroing/lifecycle
+//                                                cross-codec workspace reuse (incl. DEFLATE->Zstd->DEFLATE 4K/128K), incremental hashtable & ht3 lifecycle
 //   - test_overrun_parity_and_short_matches    : bit-exact parity across src_overrun 0..128/SIZE_MAX and padding fills,
 //                                                C++ no-overrun overloads, short-buffer (7..64 B) match finding,
 //                                                Zstd & DEFLATE N=3 inline 3/4-byte short-match (incl. ht3_bits 1/10/18 tail parity) vs N=4/5, dict=1
@@ -268,6 +269,198 @@ void test_zstd_roundtrip_and_matrix() {
 #endif
                     }
                 }
+            }
+        }
+    }
+
+    // 6. Zstd stretch-4096 boundaries, Variant B crossing matches (q>end, q==next_block_end, q>limit),
+    //    multi-stretch literal continuation (best_flags[0]=0x80), and 12,552-match early flush
+    {
+        // 6a. Stretch/block boundary sizes across N in {3, 4, 5} & block_size in {1, 4096, 4097, 131072}
+        const std::vector<uint8_t> text200k = make_text_like(200000u, 0x8201ULL);
+        for (size_t sz : {4095u, 4096u, 4097u, 4100u, 4130u, 8192u, 8193u, 16384u, 131072u, 200000u}) {
+            const std::vector<uint8_t> sub(text200k.begin(), text200k.begin() + static_cast<ptrdiff_t>(sz));
+            for (uint32_t N : {3u, 4u, 5u}) {
+                if (sz >= 131072u && N == 4u) {
+                    continue;
+                }
+                const uint32_t blks[3] = {4096u, 4097u, 131072u};
+                const size_t   nblks   = (sz <= 16384u || sz == 200000u) ? 3u : 1u;
+                for (size_t bi = 0u; bi < nblks; ++bi) {
+                    bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+                    zp.min_match_len   = N;
+                    zp.block_size      = (nblks == 1u) ? 131072u : blks[bi];
+                    zp.hash_bits       = 10u;
+                    std::vector<uint8_t> dst(bulatlz::compress_bound(zp, sz));
+                    size_t               osz = 0u;
+                    bulatlz::Stats       st{};
+                    assert(cctx.compress(zp, sub.data(), sz, dst.data(), dst.size(), osz, &st) == BULATLZ_OK);
+                    assert(st.blocks == (sz + zp.block_size - 1u) / zp.block_size);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                    verify_zstd_decompress(dst.data(), osz, sub);
+#endif
+                }
+            }
+        }
+        // block_size == 1 crossing 4096 bytes
+        {
+            const std::vector<uint8_t> sub(text200k.begin(), text200k.begin() + 4100);
+            bulatlz::Params            zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+            zp.block_size                 = 1u;
+            zp.hash_bits                  = 8u;
+            std::vector<uint8_t> dst(bulatlz::compress_bound(zp, sub.size()));
+            size_t               osz = 0u;
+            bulatlz::Stats       st{};
+            assert(cctx.compress(zp, sub.data(), sub.size(), dst.data(), dst.size(), osz, &st) == BULATLZ_OK);
+            assert(st.blocks == sub.size());
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+            verify_zstd_decompress(dst.data(), osz, sub);
+#endif
+        }
+
+        // 6b. Variant B crossing match at pos 4090..4122 (q>4096, q==next_block_end=4100, q>runner.limit)
+        //     plus skip_insert & ht3 warmup catch-up verification inside skipped [4096..4122)
+        {
+            std::vector<uint8_t> base = make_random(8200u, 0x8202ULL);
+            static const uint8_t kCross[32] = {
+                'Z','S','T','D','_','C','R','O','S','S','_','M','A','T','C','H',
+                0xD1u, 0xD2u, 0xD3u, 0xD4u, 'S','K','I','P','I','N','S','_','0','1','2','3'
+            };
+            // Place original at 16 (expires under dict_size=4096 by pos 4128) and crossing copy at 4090..4122
+            std::memcpy(base.data() + 16u, kCross, 32u);
+            std::memcpy(base.data() + 4090u, kCross, 32u);
+            // 4-byte repeat of kCross[16..20) (at 4106 inside skipped [4096..4122)) placed at 4130 -> ht3 catch-up!
+            std::memcpy(base.data() + 4130u, kCross + 16u, 4u);
+            // 8-byte repeat of kCross[20..28) (at 4110 inside skipped [4096..4122)) placed at 4144 -> skip_insert!
+            std::memcpy(base.data() + 4144u, kCross + 20u, 8u);
+
+            const struct { size_t len; uint32_t blk; } cases[3] = {
+                {8200u, 131072u}, // q = 4122 > 4096 inside single block
+                {8200u, 4100u},   // q == next_block_end (4100)
+                {4104u, 131072u}, // q = 4104 > runner.limit (4100 for N=5)
+            };
+            for (size_t ci = 0u; ci < 3u; ++ci) {
+                const std::vector<uint8_t> pay(base.begin(), base.begin() + static_cast<ptrdiff_t>(cases[ci].len));
+                for (uint32_t N : {3u, 4u, 5u}) {
+                    bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+                    zp.min_match_len   = N;
+                    zp.dict_size       = 4096u;
+                    zp.block_size      = cases[ci].blk;
+                    zp.hash_bits       = 10u;
+                    auto                 padded = make_padded(pay, zp);
+                    const size_t         bound  = bulatlz::compress_bound(zp, pay.size());
+                    std::vector<uint8_t> d0(bound), d128(bound);
+                    size_t               s0 = 0u, s128 = 0u;
+                    bulatlz::Stats       st0{};
+                    assert(cctx.compress(zp, pay.data(), pay.size(), d0.data(), d0.size(), s0, &st0) == BULATLZ_OK);
+                    assert(cctx.compress(zp, padded.data(), pay.size(), padded.size() - pay.size(),
+                                         d128.data(), d128.size(), s128) == BULATLZ_OK);
+                    assert(s0 == s128 && std::memcmp(d0.data(), d128.data(), s0) == 0);
+                    if (ci == 0u) {
+                        // Crossing match + post-crossing 8B skip_insert match (plus 4B ht3 match for N=3)
+                        assert(st0.match_tokens >= ((N == 3u) ? 3u : 2u));
+                    }
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                    verify_zstd_decompress(d0.data(), s0, pay);
+#endif
+                }
+            }
+        }
+
+        // 6c. Multi-stretch literal continuation (>8192 B incompressible) + match at relative pos 0 & pos 17
+        {
+            std::vector<uint8_t> pay = make_random(12288u + 32u + 8192u + 17u + 32u + 8192u, 0x8203ULL);
+            // Match immediately at offset 12288 (relative pos 0 of stretch 3 after 3 all-literal stretches!)
+            std::memcpy(pay.data() + 12288u, pay.data() + 64u, 32u);
+            // Match at relative pos 17 after 2 more all-literal stretches
+            std::memcpy(pay.data() + 12288u + 32u + 8192u + 17u, pay.data() + 128u, 32u);
+            for (uint32_t N : {3u, 4u, 5u}) {
+                bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+                zp.min_match_len   = N;
+                zp.dict_size       = 65536u;
+                zp.block_size      = 131072u;
+                zp.hash_bits       = 12u;
+                std::vector<uint8_t> dst(bulatlz::compress_bound(zp, pay.size()));
+                size_t               osz = 0u;
+                bulatlz::Stats       st{};
+                assert(cctx.compress(zp, pay.data(), pay.size(), dst.data(), dst.size(), osz, &st) == BULATLZ_OK);
+                assert(st.blocks == 1u && st.match_tokens >= 2u);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                verify_zstd_decompress(dst.data(), osz, pay);
+#endif
+            }
+        }
+
+        // 6d. Pathological match-dense staircase triggering BULATLZ_STRETCH_MATCH_FLUSH_LIMIT (12,552 matches)
+        {
+            // 6 distinct 256 B motifs; for each, emit 31 decreasing prefixes L=256,248,...,16 so querying
+            // each full 256 B motif yields ~4000 Pareto matches (~24,000 matches inside 1,536 positions!).
+            std::vector<std::vector<uint8_t> > motifs(6u);
+            std::vector<uint8_t>               dense;
+            dense.reserve(28000u);
+            for (size_t b = 0u; b < 6u; ++b) {
+                motifs[b] = make_random(256u, 0x8210ULL + b);
+                for (size_t L = 256u; L >= 16u; L -= 8u) {
+                    dense.insert(dense.end(), motifs[b].begin(), motifs[b].begin() + static_cast<ptrdiff_t>(L));
+                    const uint8_t sep = (L < 256u) ? static_cast<uint8_t>(motifs[b][L] ^ 0xFFu)
+                                                   : static_cast<uint8_t>(0xA5u ^ b);
+                    dense.push_back(sep);
+                }
+            }
+            const size_t pref_len = dense.size();
+            for (size_t b = 0u; b < 6u; ++b) {
+                dense.insert(dense.end(), motifs[b].begin(), motifs[b].end());
+            }
+            const size_t query_len = dense.size() - pref_len;
+            assert(pref_len < 65536u && query_len == 1536u);
+            const std::vector<uint8_t> query(dense.begin() + static_cast<ptrdiff_t>(pref_len), dense.end());
+
+            for (uint32_t N : {3u, 5u}) {
+                bulatlz::Params zp = bulatlz::default_params(BULATLZ_CODEC_ZSTD);
+                zp.min_match_len   = N;
+                zp.chain_len       = 32u;
+                zp.fast_match_len  = 64u;
+                zp.max_match_len   = 256u;
+                zp.dict_size       = 65536u;
+                zp.block_size      = 131072u;
+                zp.hash_bits       = 15u;
+
+                // Single-shot over full buffer
+                auto                 padded = make_padded(dense, zp);
+                std::vector<uint8_t> sdst(bulatlz::compress_bound(zp, dense.size()));
+                size_t               sosz = 0u;
+                assert(cctx.compress(zp, padded.data(), dense.size(), padded.size() - dense.size(),
+                                     sdst.data(), sdst.size(), sosz) == BULATLZ_OK);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                verify_zstd_decompress(sdst.data(), sosz, dense);
+#endif
+
+                // Prefix-warmed 1,536-byte chunk (< 4096 pos): stats.matches > 14000 proves early flush > 12,552!
+                std::vector<uint8_t> cdst0(bulatlz::compress_bound(zp, query_len));
+                std::vector<uint8_t> cdst128(cdst0.size());
+                size_t               cosz0 = 0u, cosz128 = 0u;
+                bulatlz::Stats       cst0{}, cst128{}, cst_p3{};
+                assert(cctx.compress_begin(zp, query_len, BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+                assert(cctx.compress_chunk(dense.data(), pref_len, query_len,
+                                           cdst0.data(), cdst0.size(), cosz0, BULATLZ_END_FINISH, &cst0) == BULATLZ_OK);
+                assert(cst0.matches > 14000u && cst0.blocks == 1u);
+                assert(cctx.compress_begin(zp, query_len, BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+                assert(cctx.compress_chunk(padded.data(), pref_len, query_len, padded.size() - dense.size(),
+                                           cdst128.data(), cdst128.size(), cosz128, BULATLZ_END_FINISH, &cst128)
+                       == BULATLZ_OK);
+                assert(cosz0 == cosz128 && std::memcmp(cdst0.data(), cdst128.data(), cosz0) == 0);
+                assert(cst0.matches == cst128.matches && cst0.estimated_cost == cst128.estimated_cost);
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                verify_zstd_decompress_with_prefix(cdst0.data(), cosz0, dense.data(), pref_len, query);
+#endif
+
+                // Diagnostic Pass 3 on the same dense flush window must match Pass 4 cost & match count
+                bulatlz::Params zp3 = zp;
+                zp3.pass            = BULATLZ_PASS_PARSE;
+                assert(cctx.compress_begin(zp3, query_len, BULATLZ_STREAM_DEFAULT) == BULATLZ_OK);
+                assert(bulatlz_compress_chunk(cctx.raw(), dense.data(), pref_len, query_len, 0u,
+                                              nullptr, 0u, nullptr, BULATLZ_END_FINISH, &cst_p3) == BULATLZ_OK);
+                assert(cst_p3.matches == cst0.matches && cst_p3.estimated_cost == cst0.estimated_cost);
             }
         }
     }
@@ -609,6 +802,48 @@ void test_cctx_reuse_and_error_recovery() {
         // 5) DEFLATE compress() after Zstd on the same context must also remain bit-exact
         assert(shared.compress(dp, padded.data(), payload.size(), ov, dout.data(), dout.size(), dout_sz) == BULATLZ_OK);
         assert(dout_sz == dref_sz && std::memcmp(dout.data(), dref.data(), dref_sz) == 0);
+
+        // 6) Fresh context: DEFLATE(4K, best_dp_cap=4097) -> Zstd(4K, needs 4131) -> Zstd(128K, stretch 4K)
+        //    -> DEFLATE(128K, needs 131073 + blk_matches) -> Zstd(128K) buffer-growth & reuse parity
+        {
+            const std::vector<uint8_t> big = make_text_like(140000u, 7778u);
+            bulatlz::Params d4  = bulatlz::default_params(BULATLZ_CODEC_DEFLATE); d4.block_size = 4096u;   d4.hash_bits = 10u;
+            bulatlz::Params z4  = bulatlz::default_params(BULATLZ_CODEC_ZSTD);    z4.block_size = 4096u;   z4.hash_bits = 10u;
+            bulatlz::Params z12 = bulatlz::default_params(BULATLZ_CODEC_ZSTD);    z12.block_size = 131072u; z12.hash_bits = 10u;
+            bulatlz::Params d12 = bulatlz::default_params(BULATLZ_CODEC_DEFLATE); d12.block_size = 131072u; d12.hash_bits = 10u;
+
+            auto run_fresh = [&](const bulatlz::Params& q) {
+                bulatlz::Compressor  fc;
+                std::vector<uint8_t> out(bulatlz::compress_bound(q, big.size()));
+                size_t               sz = 0u;
+                assert(fc.compress(q, big.data(), big.size(), out.data(), out.size(), sz) == BULATLZ_OK);
+                out.resize(sz);
+                return out;
+            };
+            const std::vector<uint8_t> rd4  = run_fresh(d4);
+            const std::vector<uint8_t> rz4  = run_fresh(z4);
+            const std::vector<uint8_t> rz12 = run_fresh(z12);
+            const std::vector<uint8_t> rd12 = run_fresh(d12);
+
+            bulatlz::Compressor sw;
+            const bulatlz::Params seq_p[5] = {d4, z4, z12, d12, z12};
+            const std::vector<uint8_t>* seq_r[5] = {&rd4, &rz4, &rz12, &rd12, &rz12};
+            for (size_t si = 0u; si < 5u; ++si) {
+                std::vector<uint8_t> out(bulatlz::compress_bound(seq_p[si], big.size()));
+                size_t               sz = 0u;
+                assert(sw.compress(seq_p[si], big.data(), big.size(), out.data(), out.size(), sz) == BULATLZ_OK);
+                assert(sz == seq_r[si]->size() && std::memcmp(out.data(), seq_r[si]->data(), sz) == 0);
+                if (seq_p[si].codec == BULATLZ_CODEC_ZSTD) {
+#ifdef BULATLZ_HAS_LIBZSTD_DECODER
+                    verify_zstd_decompress(out.data(), sz, big);
+#endif
+                } else {
+#ifdef BULATLZ_HAS_ZLIB
+                    verify_inflate(out.data(), sz, big);
+#endif
+                }
+            }
+        }
     }
 
     // 4. Dynamic ht3 lifecycle: grow/shrink/incremental zeroing, 10->empty(18) no-overflow, N=3<->N=5 & DEFLATE switches, ht3_bits=24
