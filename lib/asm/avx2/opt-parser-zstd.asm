@@ -14,22 +14,32 @@
 ; Algorithm (2-state DP: dp_M in YMM + dp_L/litlen in GPRs, Variant 3 inline K):
 ;   - Consumes Pass 2 SoA match arrays (match_cur, match_pos, match_len) directly
 ;     with zero intermediate Fill buffer and zero repacking.
-;   - Processes K matches inline per position: clamps len > 34 to 34, masks out
-;     matches from subsequent positions branchlessly (len -> 0 -> inv_M_zstd[0]),
-;     and advances match_idx to the first match of the next position.
+;   - Short matches (len <= 34) take the branchless K-inline path: matches from
+;     subsequent positions are masked out via len -> 0 -> inv_M_zstd[0], and
+;     match_idx advances to the first match of the next position.
+;   - Long matches (34 < len <= 258) belonging to cur_pos are clamped to 258:
+;     they still feed the short 3..34 window via inv_M_zstd[34], and call a
+;     single shared per-kernel helper (.long_relax) to relax lengths 35..len
+;     into the caller-owned linear buffer `long_dp[(pos + len) - long_base]`.
+;     Future / sentinel matches are masked to len 0 before the > 34 check so
+;     they never branch out of line. Every step injects the pending entry for
+;     target pos + 34 into the 32-position window tail (each target is read
+;     exactly once, so consumed slots need no clear).
 ;   - Rare >K matches on a single position branch to cold .slow_* loop.
 ;   - Exact branchless RFC 8878 offset code (no repcodes) via 3 instructions:
 ;     `sub dist + add 3 + lzcnt64` indexing reversed `of_prices_lz[64]`.
 ;   - Uses vpor + vpminuw with a single 1376-byte inv_M_zstd[-8..34] mask table
 ;     covering all 32 direct Zstd match lengths 3..34 (ML_Code 0..31, 0 extra bits).
 ;   - 32-position Modulo-2 interleaved dp_M window in m0..m3 covers [pos+2..pos+33]
-;     packing `(cost << 5) | (len - 3)`, with a 2-position delay slot in [rsp+40/44]
+;     packing `(cost << 8) | (len - 3)`, with a 2-position delay slot in [rsp+40/44]
 ;     breaking the YMM recurrence to `pos -> pos + 3`.
 ;   - Scalar 2-state literal track (dp_L in r5, litlen in r6 clamped to 128) handles
 ;     arbitrary negative diff_ll[litlen] natively and exact free trailing literals.
-;   - Writes 1-byte best_flags[pos] = (dp_M & 31) | (match_from_lit << 5) | (from_M << 6).
+;   - Writes 2-byte best_flags[pos] = (dp_M & 0xFF) | (match_from_lit << 8) | (from_M << 9).
 ;   - 2x-unrolled hot loop (zero vmovdqa swaps) with exact min_true renormalization
-;     every OPT_PARSER_RENORM_CHUNK (4096) positions preserving dp_L >= ll_prices[litlen].
+;     every OPT_ZSTD_RENORM_CHUNK (512) positions preserving uint32_t headroom
+;     and dp_L >= ll_prices[litlen]; pending long entries in the 224-target live
+;     window [next_pos + 34 .. next_pos + 257] participate in both min and renorm.
 ; =============================================================================
 
 %include "asm/x64_abi.inc"
@@ -37,8 +47,8 @@
 SECTION_RODATA 32
 
 ALIGN 32
-w_even:     times 8 dw 32, 0
-w_odd:      times 8 dw 0, 32
+w_even:     times 8 dw 256, 0
+w_odd:      times 8 dw 0, 256
 inf_mask:   times 8 dd 0x1FFFFFFF
 inf_tail:   times 8 dd 0xFFFFFFFF
 
@@ -76,6 +86,24 @@ inv_M_zstd_0:
     %assign _L _L + 1
 %endrep
 
+; Inverted 16-lane tail masks for masked long relaxation (16 rows x 64 B):
+; row r has 0x00000000 for lanes < r (valid) and 0xFFFFFFFF for lanes >= r (keep old).
+ALIGN 32
+long_tail_masks:
+%assign _r 0
+%rep 16
+    %assign _lane 0
+    %rep 16
+        %if _lane < _r
+            dd 0x00000000
+        %else
+            dd 0xFFFFFFFF
+        %endif
+        %assign _lane _lane + 1
+    %endrep
+    %assign _r _r + 1
+%endrep
+
 SECTION .text
 
 INIT_YMM avx2
@@ -89,60 +117,67 @@ INIT_YMM avx2
 ;   r2  = next_idx (match slots) / scratch 3 (DP)
 ;   r3  = scratch 1 (out_cur -> dist -> lz; dp_M_cost -> cand_new in DP)
 ;   r4  = scratch 2 (out_len -> clamped/masked len -> len * 32; best_flags in DP)
-;   r5  = dp_L (uint32_t, rel_cost << 5, includes ll_prices[litlen])
+;   r5  = dp_L (uint32_t, rel_cost << 8, includes ll_prices[litlen])
 ;   r6  = litlen (uint32_t zero-extended, clamped to [0 .. 128])
 ;   r7  = match_cur (const uint32_t*)
 ;   r8  = match_pos (const uint32_t*)
 ;   r9  = match_len (const uint32_t*)
 ;   r10 = prices (const OptParserZstdPrices*)
 ;   r11 = &inv_M_zstd_0 (base of inv_M_zstd[0], with inv_M_zstd[-8] at -256)
-;   r12 = 0 (constant for cmovae)
-;   r13 = 34 (OPT_ZSTD_MAX_LEN constant for cmova)
-;   r14 = best_flags - (pos_start + 1) (so [r14 + r0] writes best_flags[cur_pos - pos_start])
+;   r12 = 0 (constant for cmovae; borrowed by .long_relax and restored)
+;   r13 = 34 (OPT_ZSTD_MAX_LEN constant for cmp; borrowed by .long_relax and restored)
+;   r14 = best_flags - (pos_start + 1) in uint16_t units (addresses [r14 + r0*2])
 ;
 ; YMMs:
 ;   m0..m3  = dp_e0, dp_o0, dp_e1, dp_o1 covering dp_M[pos+2 .. pos+33]
 ;   m4..m7  = v_ml_e0, v_ml_o0, v_ml_e1, v_ml_o1
-;   m8      = w_even ([32, 0, ...])
-;   m9      = w_odd  ([0, 32, ...])
+;   m8      = w_even ([256, 0, ...])
+;   m9      = w_odd  ([0, 256, ...])
 ;   m10     = inf_mask (0x1FFFFFFF)
-;   m11     = inf_tail (0xFFFFFFFF)
+;   m11     = inf_tail (0xFFFFFFFF; temporarily used for injected long value / masks)
 ;   m12     = d16_0 (lengths 3..10 | 19..26) / scratch in DP
 ;   m13     = d16_1 (lengths 11..18 | 27..34) / scratch in DP
-;   m14,m15 = scratch
+;   m14,m15 = scratch (m14 holds v_base broadcast inside DP step)
 ;
-; Local stack slots (`-48`):
+; Local stack slots (`-80`, 16-byte aligned; add +8 inside .long_relax after call):
 ;   [rsp +  0] = ctx (OptParserZstdCtx*)
 ;   [rsp +  8] = total_end_p1 (pos_end + 1, uint64_t)
-;   [rsp + 16] = chunk_end_p1 (min(cur + 4096, pos_end) + 1, uint64_t)
+;   [rsp + 16] = chunk_end_p1 (min(cur + 512, pos_end) + 1, uint64_t)
 ;   [rsp + 24] = chunk_even_p1 (inner 2x loop limit, uint64_t)
 ;   [rsp + 32] = src - 1 (const uint8_t*)
 ;   [rsp + 40] = dp_M_even (uint32_t delay slot for even steps)
 ;   [rsp + 44] = dp_M_odd  (uint32_t delay slot for odd steps)
+;   [rsp + 48] = long_ptr_adj = long_dp - 4*long_base (uint64_t linear-buffer base)
+;   [rsp + 56] = long-relax target pointer scratch
+;   [rsp + 60] = long-relax scalar base scratch
+;   [rsp + 64] = long-relax saved out_cur (uint32_t scratch)
+;   [rsp + 68] = long-relax tail count scratch
 ; =============================================================================
 
-; Single inline match slot %1 (0 .. K-1):
-;   - Reads match_cur/match_pos/match_len at [base + r1*4 + %1*4].
-;   - Clamps len to 34; forces len = 0 when match_cur >= pos_p1 (future/sentinel).
+; Single inline match slot %2 (0 .. K-1) for step %1 (0, 1, t):
+;   - Reads match_cur/match_pos/match_len at [base + r1*4 + %2*4].
+;   - Masks future/sentinel matches to len = 0 BEFORE the > 34 check so lookahead
+;     matches from subsequent positions never branch to .long_*.
 ;   - Advances r2 via `adc r2, 0` when match_cur == cur_pos.
-;   - Computes reversed Zstd offset index `lz = lzcnt64((uint64_t)dist + 3)` in [31..61].
-;   - Updates d16_0 (m12) and d16_1 (m13) via vpor (slot 0) or vpor + vpminuw (slots >= 1).
-%macro OPT_ZSTD_MATCH_SLOT 1
-    mov     r3d, dword [r7 + r1*4 + (%1)*4]         ; out_cur[idx + i]
-    mov     r4d, dword [r9 + r1*4 + (%1)*4]         ; out_len[idx + i]
-    cmp     r4d, OPT_ZSTD_MAX_LEN
-    cmova   r4d, r13d                               ; clamp len <= 34
+;   - Short path (len <= 34): branchless d16 update.
+;   - Long path (cur_pos match with len > 34): stub calls shared .long_relax.
+%macro OPT_ZSTD_MATCH_SLOT 2
+    mov     r3d, dword [r7 + r1*4 + (%2)*4]         ; out_cur[idx + i]
+    mov     r4d, dword [r9 + r1*4 + (%2)*4]         ; out_len[idx + i]
     cmp     r3d, r0d                                ; CF=1 <=> out_cur == cur_pos
     cmovae  r4d, r12d                               ; mask future/sentinel match -> len = 0 (keeps CF)
     adc     r2, 0                                   ; advance next_idx if match belongs to cur_pos
+    cmp     r4d, r13d                               ; > 34? (never true for future/sentinel)
+    ja      .long_%1_%2
+.short_%1_%2:
     shl     r4d, 5                                  ; len * 32 -> byte offset into inv_M_zstd
 
-    sub     r3d, dword [r8 + r1*4 + (%1)*4]         ; dist = out_cur - out_match (>= 1), zero-extends r3
+    sub     r3d, dword [r8 + r1*4 + (%2)*4]         ; dist = out_cur - out_match (>= 1), zero-extends r3
     add     r3, 3                                   ; off_base = (uint64_t)dist + 3 (>= 4)
     lzcnt   r3, r3                                  ; lz in [31..61] (same src/dst avoids false dep)
 
     vpbroadcastw m14, word [r10 + r3*2]             ; of_prices_lz[lz]
-%if (%1) == 0
+%if (%2) == 0
     vpor    m12, m14, [r11 + r4]                    ; d16_0 = of_price | inv_M_zstd[len]
     vpor    m13, m14, [r11 + r4 - 256]              ; d16_1 = of_price | inv_M_zstd[len - 8]
 %else
@@ -161,45 +196,49 @@ INIT_YMM avx2
 ; On exit: new (dp_e0, dp_o0, dp_e1, dp_o1) live in (m%4, m%3, m%6, m%5) and r0d += 1.
 %macro OPT_ZSTD_DP_STEP 7
     mov     r2, r1                                  ; next_idx = match_idx
-%assign _slot 0
-%rep %2
-    OPT_ZSTD_MATCH_SLOT _slot
-    %assign _slot _slot + 1
-%endrep
+    OPT_ZSTD_MATCH_SLOT %1, 0
+    OPT_ZSTD_MATCH_SLOT %1, 1
+    OPT_ZSTD_MATCH_SLOT %1, 2
+%if %2 >= 4
+    OPT_ZSTD_MATCH_SLOT %1, 3
+%endif
+%if %2 >= 5
+    OPT_ZSTD_MATCH_SLOT %1, 4
+%endif
     cmp     dword [r7 + r1*4 + (%2)*4], r0d         ; >K matches at cur_pos?
     jb      .slow_%1
 .after_%1:
     mov     r1, r2                                  ; match_idx = next_idx (r2 is now free)
 
     ; First half (lengths 3..10 | 19..26): unpack d16_0 -> c_e0 (m15), c_o0 (m12)
-    vpmaddwd m15, m12, m8                           ; even words << 5 (INF16 -> -32)
-    vpmaddwd m12, m12, m9                           ; odd words  << 5
-    vpand    m15, m15, m10                          ; INF16 -> 0x1FFFFFE0
+    vpmaddwd m15, m12, m8                           ; even words << 8 (INF16 -> -256)
+    vpmaddwd m12, m12, m9                           ; odd words  << 8
+    vpand    m15, m15, m10                          ; INF16 -> 0x1FFFFF00
     vpand    m12, m12, m10
-    vpaddd   m15, m15, m4                           ; c_e0 = ((of + ml) << 5) | (len - 3)
+    vpaddd   m15, m15, m4                           ; c_e0 = ((of + ml) << 8) | (len - 3)
     vpaddd   m12, m12, m5                           ; c_o0
 
     ; 1. Load dp_M_raw[pos] from 2-pos delay slot, save dp_M_raw[pos + 2] from xm%3
     mov     r4d, dword [rsp + (%7)]                 ; dp_M_raw[pos]
     vmovd   dword [rsp + (%7)], xm%3                ; save dp_M_raw[pos + 2] for pos + 2
     mov     r3d, r4d
-    and     r3d, -32                                ; r3d = dp_M_cost[pos] (low 5 bits cleared)
-    and     r4d, 31                                 ; r4d = (best_match_len - 3), bits 0..4 of best_flags
+    and     r3d, -256                               ; r3d = dp_M_cost[pos] (low 8 bits cleared)
+    and     r4d, 255                                ; r4d = best_match_len - 3, bits 0..7
 
-    ; 2. Match base cost at pos: v_base = min(dp_M_cost + ll[0], dp_L), bit 5 = match_from_lit
+    ; 2. Match base cost at pos: v_base = min(dp_M_cost + ll[0], dp_L), bit 8 = match_from_lit
     mov     r2d, r3d
-    add     r2d, dword [r10 + OptParserZstdPrices.ll_prices + 0] ; base_M = dp_M_cost + (ll[0] << 5)
+    add     r2d, dword [r10 + OptParserZstdPrices.ll_prices + 0] ; base_M = dp_M_cost + (ll[0] << 8)
     cmp     r5d, r2d                                ; CF=1 <=> dp_L < base_M (match_from_lit)
     cmovb   r2d, r5d                                ; r2d = v_base = min(base_M, dp_L)
     vmovd   xm14, r2d
     vpbroadcastd m14, xm14                          ; m14 = v_base
     sbb     r2d, r2d                                ; -1 if match_from_lit, else 0 (uses CF from cmp)
-    and     r2d, 32                                 ; bit 5 = match_from_lit << 5
-    or      r4d, r2d                                ; r4d = (len - 3) | (match_from_lit << 5)
+    and     r2d, 0x100                              ; bit 8 = match_from_lit << 8
+    or      r4d, r2d
 
-    ; 3. Scalar 2-state literal track update: dp_L[pos + 1], litlen, bit 6 = from_M
-    add     r3d, dword [r10 + OptParserZstdPrices.ll_prices + 4] ; cand_new = dp_M_cost + (ll[1] << 5)
-    add     r5d, dword [r10 + OptParserZstdPrices.diff_ll + r6*4] ; cand_ext = dp_L + (diff_ll[litlen] << 5)
+    ; 3. Scalar 2-state literal track update: dp_L[pos + 1], litlen, bit 9 = from_M
+    add     r3d, dword [r10 + OptParserZstdPrices.ll_prices + 4] ; cand_new = dp_M_cost + (ll[1] << 8)
+    add     r5d, dword [r10 + OptParserZstdPrices.diff_ll + r6*4] ; cand_ext = dp_L + (diff_ll[litlen] << 8)
     lea     r2d, [r6 + 1]                           ; next_ll = litlen + 1 (1..129)
     cmp     r2d, OPT_ZSTD_MAX_LL
     cmova   r2d, r6d                                ; clamp next_ll <= 128
@@ -208,9 +247,9 @@ INIT_YMM avx2
     mov     r6d, 1                                  ; tentative litlen = 1 (mov preserves CF)
     cmovae  r6d, r2d                                ; if !from_M -> litlen = next_ll (preserves CF)
     sbb     r2d, r2d                                ; -1 if from_M, else 0
-    and     r2d, 64                                 ; bit 6 = from_M << 6
+    and     r2d, 0x200                              ; bit 9 = from_M << 9
     or      r4d, r2d                                ; r4d = full best_flags[pos]
-    mov     byte [r14 + r0], r4b                    ; store best_flags[pos]
+    mov     word [r14 + r0*2], r4w                  ; store 16-bit best_flags[pos]
 
     ; Add literal byte price to dp_L[pos + 1]
     mov     r2,  [rsp + 32]                         ; src - 1
@@ -221,14 +260,16 @@ INIT_YMM avx2
     vpaddd     m15, m14, m15                        ; cand_e0 (lengths 3,5,7,9 | 19,21,23,25)
     vpminud    m%4, m%4, m15                        ; new_dp_e0 -> dp_o0 reg
     vpalignr   m15, m%5, m%3, 4                     ; sh_o0 = alignr(dp_e1, dp_e0, 4)
-    vperm2i128 m%3, m%3, m11, 0x21                  ; t1 = [dp_e0.hi | INF32]
+    mov        r2, [rsp + 48]                       ; long_ptr_adj = long_dp - 4*long_base
+    vmovd      xm11, dword [r2 + r0*4 + 132]        ; lane 0 = pending long value at pos + 34
+    vperm2i128 m%3, m%3, m11, 0x21                  ; t1 = [dp_e0.hi | injected]
     vpalignr   m%5, m%3, m%5, 4                     ; sh_o1 = alignr(t1, dp_e1, 4) -> dp_e1 reg
     vpaddd     m12, m14, m12                        ; cand_o0 (lengths 4,6,8,10 | 20,22,24,26)
     vpminud    m%3, m15, m12                        ; new_dp_o0 -> dp_e0 reg
 
     ; 5. Second half (lengths 11..18 | 27..34): unpack d16_1 -> c_e1 (m15), c_o1 (m13)
-    vpmaddwd m15, m13, m8                           ; even words << 5
-    vpmaddwd m13, m13, m9                           ; odd words  << 5
+    vpmaddwd m15, m13, m8                           ; even words << 8
+    vpmaddwd m13, m13, m9                           ; odd words  << 8
     vpand    m15, m15, m10
     vpand    m13, m13, m10
     vpaddd   m15, m15, m6                           ; c_e1
@@ -242,19 +283,22 @@ INIT_YMM avx2
 %endmacro
 
 ; Cold overflow loop for positions with >K matches (r2 starts at r1 + K).
-%macro OPT_ZSTD_SLOW_EXTRA 1
+;   %1 = label suffix (0, 1, t)
+;   %2 = stack offset of current dp_M delay slot (40 for even, 44 for odd)
+%macro OPT_ZSTD_SLOW_EXTRA 2
 ALIGN 16
 .slow_%1:
 %%slp:
     mov     r3d, dword [r7 + r2*4]                  ; out_cur[r2] (== cur_pos)
     mov     r4d, dword [r9 + r2*4]                  ; out_len[r2]
-    cmp     r4d, OPT_ZSTD_MAX_LEN
-    cmova   r4d, r13d                               ; clamp len <= 34
+    cmp     r4d, r13d                               ; > 34?
+    ja      .long_slow_%1
+.slow_cont_%1:
     shl     r4d, 5                                  ; len * 32
 
-    sub     r3d, dword [r8 + r2*4]                  ; dist = out_cur - out_match (>= 1), zero-extends r3
-    add     r3, 3                                   ; off_base = (uint64_t)dist + 3
-    lzcnt   r3, r3                                  ; lz in [31..61]
+    sub     r3d, dword [r8 + r2*4]                  ; dist = out_cur - out_match (>= 1)
+    add     r3, 3
+    lzcnt   r3, r3
 
     vpbroadcastw m14, word [r10 + r3*2]
     vpor    m15, m14, [r11 + r4]
@@ -266,14 +310,17 @@ ALIGN 16
     cmp     dword [r7 + r2*4], r0d                  ; more matches at cur_pos?
     jb      %%slp
     jmp     .after_%1
+.long_slow_%1:
+    mov     r12d, dword [r8 + r2*4]                 ; match_pos
+    mov     r13d, dword [rsp + (%2)]                ; dp_M_raw[cur_pos]
+    call    .long_relax
+    jmp     .slow_cont_%1
 %endmacro
 
-; Renormalize all active states (dp_M[pos..pos+33] and dp_L) by aligned
-; min_true = min(min(m0..m3), dp_M[pos], dp_M[pos+1], dp_L - ll_prices[litlen]) & ~31
-; and accumulate (min_true >> 5) into ctx->cost_base.
-; Preserves dp_L >= ll_prices[litlen] so negative diff_ll never underflows,
-; preserves all INF32 (0xFFFFFFFF) lanes and all low 5-bit (len - 3) fields.
-; Clobbers m14, m15, r2, r3, r4.
+; Renormalize all active states (dp_M[pos..pos+33], dp_L and pending long-buffer window)
+; by aligned min_true & ~255 and accumulate (min_true >> 8) into ctx->cost_base.
+; Preserves dp_L >= ll_prices[litlen], all INF32 sentinels and low 8-bit tags.
+; Clobbers m12, m14, m15, r2, r3, r4.
 %macro OPT_ZSTD_RENORM 0
     vpminud      m14, m0, m1
     vpminud      m15, m2, m3
@@ -293,13 +340,36 @@ ALIGN 16
     cmp          r2d, r3d
     cmovb        r3d, r2d
     mov          r2d, r5d                           ; dp_L
-    sub          r2d, dword [r10 + OptParserZstdPrices.ll_prices + r6*4] ; true_L = dp_L - ll[litlen]
+    sub          r2d, dword [r10 + OptParserZstdPrices.ll_prices + r6*4]
     cmp          r2d, r3d
-    cmovb        r3d, r2d                           ; r3d = min_true
+    cmovb        r3d, r2d                           ; r3d = min_true over active states
 
-    and          r3d, -32                           ; min_aligned = min_true & ~31
+    ; Pending long entries at targets [pos_next + 34 .. pos_next + 257] are part
+    ; of the DP frontier (224 entries = 28 YMM vectors, linear buffer).
+    vmovd        xm14, r3d
+    vpbroadcastd m14, xm14
+    mov          r2, [rsp + 48]                     ; long_ptr_adj
+    lea          r4, [r0 + 33]                      ; next injection target = pos + 34
+    lea          r2, [r2 + r4*4]
+    mov          r4d, 28
+%%pend_min:
+    vpminud      m14, m14, [r2]
+    add          r2, 32
+    dec          r4d
+    jnz          %%pend_min
+    vextracti128 xm15, m14, 1
+    vpminud      xm14, xm14, xm15
+    vpshufd      xm15, xm14, 0x4E
+    vpminud      xm14, xm14, xm15
+    vpshufd      xm15, xm14, 0xB1
+    vpminud      xm14, xm14, xm15
+    vmovd        r2d, xm14
+    cmp          r2d, r3d
+    cmovb        r3d, r2d                           ; r3d = min_true incl. pending long entries
+
+    and          r3d, -256                          ; min_aligned = min_true & ~255
     mov          r2d, r3d
-    shr          r2d, 5                             ; min_cost (zero-extended)
+    shr          r2d, OPT_ZSTD_LEN_BITS
     mov          r4, [rsp + 0]                      ; ctx
     add          qword [r4 + OptParserZstdCtx.cost_base], r2
 
@@ -309,6 +379,7 @@ ALIGN 16
 
     vmovd        xm14, r3d
     vpbroadcastd m14, xm14
+    vmovdqa      m11, [rel inf_tail]
 
     vpcmpeqd     m15, m0, m11
     vpandn       m15, m15, m14
@@ -325,13 +396,121 @@ ALIGN 16
     vpcmpeqd     m15, m3, m11
     vpandn       m15, m15, m14
     vpsubd       m3,  m3, m15
+
+    ; Renormalize the 224 live pending long entries (28 YMM vectors) when min_aligned != 0.
+    test         r3d, r3d
+    jz           %%skip_pend_renorm
+    mov          r2, [rsp + 48]                     ; long_ptr_adj
+    lea          r4, [r0 + 33]                      ; next injection target = pos + 34
+    lea          r2, [r2 + r4*4]
+    mov          r4d, 28
+%%pend_renorm:
+    vmovdqu      m15, [r2]
+    vpcmpeqd     m12, m15, m11
+    vpandn       m12, m12, m14
+    vpsubd       m15, m15, m12
+    vmovdqu      [r2], m15
+    add          r2, 32
+    dec          r4d
+    jnz          %%pend_renorm
+%%skip_pend_renorm:
+%endmacro
+
+; Tiny out-of-line stub for inline slot (step suffix %1, slot %2, delay slot offset %3).
+%macro OPT_ZSTD_SLOT_LONG 3
+.long_%1_%2:
+    mov     r12d, dword [r8 + r1*4 + (%2)*4]        ; match_pos
+    mov     r13d, dword [rsp + (%3)]                ; dp_M_raw[cur_pos]
+    call    .long_relax
+    jmp     .short_%1_%2
+%endmacro
+
+; Single shared per-kernel long-match relaxation helper (called via intra-function `call`).
+; Note: `call` decrements rsp by 8, so main stack slots are at +8 inside this helper.
+; Input:  r3d = out_cur, r4d = raw match len (> 34), r12d = match_pos, r13d = dp_M_raw[cur_pos].
+; Output: r3d = out_cur, r4d = 34 (feed short window as len 34), r12 = 0, r13 = 34.
+; Preserves r0..r2, r5..r11, r14, m0..m10, m12..m13 (clobbers m11, m14, m15).
+%macro OPT_ZSTD_LONG_RELAX_HELPER 0
+ALIGN 16
+.long_relax:
+    mov     dword [rsp + 72], r3d                   ; save out_cur (main rsp+64)
+    cmp     r4d, OPT_ZSTD_MAX_MATCH_LEN
+    jbe     %%len_ok
+    mov     r4d, OPT_ZSTD_MAX_MATCH_LEN             ; clamp len <= 258
+%%len_ok:
+    sub     r3d, r12d                               ; dist = out_cur - match_pos (>= 1)
+    add     r3, 3
+    lzcnt   r3, r3
+    movzx   r3d, word [r10 + r3*2]                  ; of_prices_lz[lz]
+    shl     r3d, OPT_ZSTD_LEN_BITS
+
+    ; Compute v_base = min(dp_M_cost[cur_pos] + ll_prices[0], dp_L[cur_pos]).
+    and     r13d, -256
+    add     r13d, dword [r10 + OptParserZstdPrices.ll_prices + 0]
+    cmp     r5d, r13d
+    cmovb   r13d, r5d                               ; v_base
+    add     r13d, r3d                               ; base = v_base + (of_price << 8)
+    mov     dword [rsp + 68], r13d                  ; base scalar (main rsp+60)
+
+; n = len - 34 entries (lengths 35..len), linear target pos+35 = (pos+1)+34.
+    sub     r4d, OPT_ZSTD_MAX_LEN
+    mov     r3, [rsp + 56]                          ; long_ptr_adj (main rsp+48)
+    lea     r12, [r0 + 34]                          ; target position = pos + 35
+    lea     r3, [r3 + r12*4]                        ; long buffer target pointer
+    lea     r12, [r10 + OptParserZstdPrices.ml_long_packed]
+    vpbroadcastd m14, dword [rsp + 68]
+
+    mov     r13d, r4d
+    and     r4d, 15                                 ; tail entries (0..15)
+    mov     dword [rsp + 68], r4d                   ; stash tail count (base slot reused)
+    shr     r13d, 4                                 ; full 16-entry chunks
+    test    r13d, r13d
+    jz      %%tail_check
+%%vec16_body:
+    vmovdqu m15, [r12]                              ; (ml_price << 8) | (len - 3)
+    vmovdqu m11, [r12 + 32]
+    vpaddd  m15, m15, m14
+    vpaddd  m11, m11, m14
+    vpminud m15, m15, [r3]
+    vpminud m11, m11, [r3 + 32]
+    vmovdqu [r3], m15
+    vmovdqu [r3 + 32], m11
+    add     r12, 64
+    add     r3, 64
+    dec     r13d
+    jnz     %%vec16_body
+%%tail_check:
+    mov     r4d, dword [rsp + 68]                   ; tail entries (0..15)
+    test    r4d, r4d
+    jz      %%relax_done
+    shl     r4d, 6
+    lea     r13, [rel long_tail_masks]
+    add     r13, r4
+    vmovdqu m15, [r12]
+    vpaddd  m15, m15, m14
+    vmovdqu m11, [r13]
+    vpor    m15, m15, m11
+    vpminud m15, m15, [r3]
+    vmovdqu [r3], m15
+    vmovdqu m15, [r12 + 32]
+    vpaddd  m15, m15, m14
+    vmovdqu m11, [r13 + 32]
+    vpor    m15, m15, m11
+    vpminud m15, m15, [r3 + 32]
+    vmovdqu [r3 + 32], m15
+%%relax_done:
+    xor     r12d, r12d                              ; restore const 0
+    mov     r13d, OPT_ZSTD_MAX_LEN                  ; restore const 34
+    mov     r4d, OPT_ZSTD_MAX_LEN                   ; feed short window as len 34
+    mov     r3d, dword [rsp + 72]                   ; restore out_cur
+    ret
 %endmacro
 
 ; =============================================================================
 ; Exported kernel generator: OPT_PARSER_ZSTD_FUNC <name>, <K>
 ; =============================================================================
 %macro OPT_PARSER_ZSTD_FUNC 2
-cglobal %1, 1, 15, 16, -48, ctx
+cglobal %1, 1, 15, 16, -80, ctx
     mov     r1d, dword [r0 + OptParserZstdCtx.pos_start]
     mov     r2d, dword [r0 + OptParserZstdCtx.pos_end]
     cmp     r1d, r2d
@@ -348,6 +527,11 @@ cglobal %1, 1, 15, 16, -48, ctx
     mov     dword [rsp + 40], r3d                   ; dp_M_even = dp_M[pos]
     mov     r3d, dword [r0 + OptParserZstdCtx.dp_M_p1]
     mov     dword [rsp + 44], r3d                   ; dp_M_odd  = dp_M[pos + 1]
+    mov     r3,  [r0 + OptParserZstdCtx.long_dp]
+    mov     r4d, dword [r0 + OptParserZstdCtx.long_base]
+    shl     r4, 2
+    sub     r3, r4
+    mov     qword [rsp + 48], r3                    ; long_dp - 4*long_base (linear buffer)
 
     mov     r5d, dword [r0 + OptParserZstdCtx.dp_L]
     mov     r6d, dword [r0 + OptParserZstdCtx.litlen]
@@ -359,8 +543,9 @@ cglobal %1, 1, 15, 16, -48, ctx
     xor     r12d, r12d                              ; const 0
     mov     r13d, OPT_ZSTD_MAX_LEN                  ; const 34
     mov     r14, [r0 + OptParserZstdCtx.best_flags]
-    sub     r14, r1                                 ; best_flags - pos_start (r1 zero-extended)
-    dec     r14                                     ; best_flags - (pos_start + 1)
+    lea     r3, [r1 + 1]                            ; pos_start + 1
+    shl     r3, 1                                   ; uint16_t entry size
+    sub     r14, r3                                 ; best_flags - (pos_start + 1) in entries
 
     ; Load DP state dp_M[pos+2 .. pos+33] and ML/vector constants
     vmovdqu m0, [r0 + OptParserZstdCtx.dp + 0]
@@ -383,7 +568,7 @@ cglobal %1, 1, 15, 16, -48, ctx
     mov     r1, r3                                  ; r1 = match_idx (zero-extended)
 
 .chunk_loop:
-    lea     r3, [r0 + OPT_PARSER_RENORM_CHUNK]
+    lea     r3, [r0 + OPT_ZSTD_RENORM_CHUNK]
     cmp     r3, [rsp + 8]
     jbe     .chunk_ok
     mov     r3, [rsp + 8]
@@ -443,10 +628,10 @@ ALIGN 32
     mov     dword [r4 + OptParserZstdCtx.match_idx], r1d
 
     ; Return exact block-end cost (free trailing literals):
-    ;   cost_base + min(dp_M_cur >> 5, (dp_L - ll_prices[litlen]) >> 5)
+    ;   cost_base + min(dp_M_cur >> 8, (dp_L - ll_prices[litlen]) >> 8)
     sub     r5d, dword [r10 + OptParserZstdPrices.ll_prices + r6*4]
-    shr     r2d, 5
-    shr     r5d, 5
+    shr     r2d, OPT_ZSTD_LEN_BITS
+    shr     r5d, OPT_ZSTD_LEN_BITS
     cmp     r5d, r2d
     cmovb   r2d, r5d
     mov     eax, r2d
@@ -459,17 +644,39 @@ ALIGN 32
     mov     r4d, dword [r0 + OptParserZstdCtx.litlen]
     mov     r10, [r0 + OptParserZstdCtx.prices]
     sub     r3d, dword [r10 + OptParserZstdPrices.ll_prices + r4*4]
-    shr     r2d, 5
-    shr     r3d, 5
+    shr     r2d, OPT_ZSTD_LEN_BITS
+    shr     r3d, OPT_ZSTD_LEN_BITS
     cmp     r3d, r2d
     cmovb   r2d, r3d
     mov     eax, r2d
     add     rax, qword [r0 + OptParserZstdCtx.cost_base]
     RET
 
-    OPT_ZSTD_SLOW_EXTRA 0
-    OPT_ZSTD_SLOW_EXTRA 1
-    OPT_ZSTD_SLOW_EXTRA t
+    OPT_ZSTD_SLOW_EXTRA 0, 40
+    OPT_ZSTD_SLOW_EXTRA 1, 44
+    OPT_ZSTD_SLOW_EXTRA t, 40
+
+    OPT_ZSTD_SLOT_LONG 0, 0, 40
+    OPT_ZSTD_SLOT_LONG 0, 1, 40
+    OPT_ZSTD_SLOT_LONG 0, 2, 40
+    OPT_ZSTD_SLOT_LONG 1, 0, 44
+    OPT_ZSTD_SLOT_LONG 1, 1, 44
+    OPT_ZSTD_SLOT_LONG 1, 2, 44
+    OPT_ZSTD_SLOT_LONG t, 0, 40
+    OPT_ZSTD_SLOT_LONG t, 1, 40
+    OPT_ZSTD_SLOT_LONG t, 2, 40
+%if %2 >= 4
+    OPT_ZSTD_SLOT_LONG 0, 3, 40
+    OPT_ZSTD_SLOT_LONG 1, 3, 44
+    OPT_ZSTD_SLOT_LONG t, 3, 40
+%endif
+%if %2 >= 5
+    OPT_ZSTD_SLOT_LONG 0, 4, 40
+    OPT_ZSTD_SLOT_LONG 1, 4, 44
+    OPT_ZSTD_SLOT_LONG t, 4, 40
+%endif
+
+    OPT_ZSTD_LONG_RELAX_HELPER
 %endmacro
 
 OPT_PARSER_ZSTD_FUNC opt_parser_zstd_k3, 3

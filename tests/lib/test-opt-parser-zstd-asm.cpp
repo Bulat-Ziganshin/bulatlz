@@ -6,7 +6,7 @@
 //   - test_default_prices_and_of_codes            : Zstd default LL/ML/OF price tables & offset codes
 //   - test_sizes_and_parity                       : DP sizes and scalar/ASM bit-exact parity
 //   - test_match_counts_per_position              : K=3/4/5 match count edge cases per position
-//   - test_match_lengths                          : min..256 length boundaries
+//   - test_match_lengths                          : min..258 length boundaries, long RLE & end-of-buffer truncation
 //   - test_all_offset_codes                       : full Zstd offset code table coverage
 //   - test_negative_diff_ll_and_clamping          : negative diff_ll clamping invariants
 //   - test_renormalization_and_streaming          : 16-bit cost renormalization & multi-chunk streaming
@@ -87,6 +87,25 @@ struct TestMatchBuf {
     const uint32_t* len_data() const { return buf.len; }
 };
 
+struct TestZstdLongBuf {
+    std::vector<uint32_t> data;
+    void init(bulatlz_opt_parser_zstd_ctx& ctx, uint32_t base, uint32_t pos_end) {
+        const size_t need = static_cast<size_t>(pos_end - base) + BULATLZ_OPT_ZSTD_MAX_MATCH_LEN;
+        if (data.size() < need) {
+            data.assign(need, BULATLZ_OPT_PARSER_INF32);
+        }
+        ctx.long_dp   = data.data();
+        ctx.long_base = base;
+        ctx.long_cap  = static_cast<uint32_t>(data.size());
+        bulatlz_reset_opt_parser_zstd_block(&ctx);
+    }
+    void rebind(bulatlz_opt_parser_zstd_ctx& ctx, uint32_t base) {
+        ctx.long_dp   = data.data();
+        ctx.long_base = base;
+        ctx.long_cap  = static_cast<uint32_t>(data.size());
+    }
+};
+
 struct KernelEntry {
     const char*           name;
     uint32_t              K;
@@ -143,7 +162,7 @@ struct MatchArrays {
 // =============================================================================
 // 1. Bit-exact C++17 reference mirroring `opt-parser-zstd.asm`
 // =============================================================================
-static void renorm_zstd_ref(bulatlz_opt_parser_zstd_ctx& ctx) noexcept {
+static void renorm_zstd_ref(bulatlz_opt_parser_zstd_ctx& ctx, uint32_t next_pos) noexcept {
     uint32_t min_true = BULATLZ_OPT_PARSER_INF32;
     for (uint32_t i = 0; i < 32u; ++i) {
         min_true = std::min(min_true, ctx.dp[i]);
@@ -152,9 +171,15 @@ static void renorm_zstd_ref(bulatlz_opt_parser_zstd_ctx& ctx) noexcept {
     min_true = std::min(min_true, ctx.dp_M_p1);
     const uint32_t true_L = ctx.dp_L - ctx.prices->ll_prices[ctx.litlen];
     min_true = std::min(min_true, true_L);
+    const uint64_t lo = static_cast<uint64_t>(next_pos) + BULATLZ_OPT_ZSTD_MAX_LEN - ctx.long_base;
+    for (uint64_t i = lo; i < lo + BULATLZ_OPT_ZSTD_LONG_COUNT; ++i) {
+        if (ctx.long_dp[i] != BULATLZ_OPT_PARSER_INF32) {
+            min_true = std::min(min_true, ctx.long_dp[i]);
+        }
+    }
 
-    const uint32_t min_aligned = min_true & ~31u;
-    ctx.cost_base += static_cast<uint64_t>(min_aligned >> 5);
+    const uint32_t min_aligned = min_true & ~255u;
+    ctx.cost_base += static_cast<uint64_t>(min_aligned >> BULATLZ_OPT_ZSTD_LEN_BITS);
     ctx.dp_M_cur  -= min_aligned;
     ctx.dp_M_p1   -= min_aligned;
     ctx.dp_L      -= min_aligned;
@@ -163,11 +188,33 @@ static void renorm_zstd_ref(bulatlz_opt_parser_zstd_ctx& ctx) noexcept {
             ctx.dp[i] -= min_aligned;
         }
     }
+    for (uint64_t i = lo; i < lo + BULATLZ_OPT_ZSTD_LONG_COUNT; ++i) {
+        if (ctx.long_dp[i] != BULATLZ_OPT_PARSER_INF32) {
+            ctx.long_dp[i] -= min_aligned;
+        }
+    }
+}
+
+static bool zstd_long_live_equal(const bulatlz_opt_parser_zstd_ctx& a,
+                                 const std::vector<uint32_t>& ab,
+                                 const bulatlz_opt_parser_zstd_ctx& b,
+                                 const std::vector<uint32_t>& bb,
+                                 uint32_t next_pos) noexcept {
+    if (a.long_base != b.long_base) {
+        return false;
+    }
+    const uint64_t lo = static_cast<uint64_t>(next_pos) + BULATLZ_OPT_ZSTD_MAX_LEN - a.long_base;
+    const uint64_t hi = lo + BULATLZ_OPT_ZSTD_LONG_COUNT;
+    if ((lo > ab.size()) || (hi > ab.size()) || (hi > bb.size())) {
+        return false;
+    }
+    return std::memcmp(ab.data() + lo, bb.data() + lo,
+                       BULATLZ_OPT_ZSTD_LONG_COUNT * sizeof(uint32_t)) == 0;
 }
 
 static uint64_t zstd_ctx_end_cost(const bulatlz_opt_parser_zstd_ctx& ctx) noexcept {
-    const uint32_t cost_M = ctx.dp_M_cur >> 5;
-    const uint32_t cost_L = (ctx.dp_L - ctx.prices->ll_prices[ctx.litlen]) >> 5;
+    const uint32_t cost_M = ctx.dp_M_cur >> BULATLZ_OPT_ZSTD_LEN_BITS;
+    const uint32_t cost_L = (ctx.dp_L - ctx.prices->ll_prices[ctx.litlen]) >> BULATLZ_OPT_ZSTD_LEN_BITS;
     return ctx.cost_base + static_cast<uint64_t>(std::min(cost_M, cost_L));
 }
 
@@ -196,35 +243,51 @@ static uint64_t opt_parser_zstd_ref_exact(bulatlz_opt_parser_zstd_ctx* ctx) noex
     uint32_t litlen    = ctx->litlen;
 
     while (pos < end) {
-        const uint32_t chunk_end = (end - pos > BULATLZ_OPT_PARSER_RENORM_CHUNK)
-                                       ? (pos + BULATLZ_OPT_PARSER_RENORM_CHUNK)
+        const uint32_t chunk_end = (end - pos > BULATLZ_OPT_ZSTD_RENORM_CHUNK)
+                                       ? (pos + BULATLZ_OPT_ZSTD_RENORM_CHUNK)
                                        : end;
         for (; pos < chunk_end; ++pos) {
-            uint16_t d16[32];
-            std::fill_n(d16, 32u, uint16_t{0xFFFFu});
-
-            while (ctx->match_cur[idx] == pos) {
-                const uint32_t dist = ctx->match_cur[idx] - ctx->match_pos[idx];
-                const uint32_t lz   = bulatlz_zstd_of_lz_index(dist);
-                const uint16_t of16 = ctx->prices->of_prices_lz[lz];
-                const uint32_t mlen = std::min<uint32_t>(ctx->match_len[idx], BULATLZ_OPT_ZSTD_MAX_LEN);
-                for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= mlen; ++len) {
-                    const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
-                    d16[k] = std::min(d16[k], of16);
-                }
-                ++idx;
-            }
-
             const uint32_t dp_M_raw  = dp_M_cur;
-            const uint32_t dp_M_cost = dp_M_raw & ~31u;
+            const uint32_t dp_M_cost = dp_M_raw & ~255u;
             const uint32_t dp_M_p2   = lin_dp[0];
 
-            // Match base cost and match_from_lit (bit 5)
+            // Match base cost and match_from_lit (bit 8)
             const uint32_t base_M         = dp_M_cost + ctx->prices->ll_prices[0];
             const bool     match_from_lit = (dp_L < base_M);
             const uint32_t v_base         = match_from_lit ? dp_L : base_M;
 
-            // Scalar 2-state literal update and from_M (bit 6)
+            uint16_t d16[32];
+            std::fill_n(d16, 32u, uint16_t{0xFFFFu});
+
+            while (ctx->match_cur[idx] == pos) {
+                const uint32_t dist  = ctx->match_cur[idx] - ctx->match_pos[idx];
+                const uint32_t lz    = bulatlz_zstd_of_lz_index(dist);
+                const uint16_t of16  = ctx->prices->of_prices_lz[lz];
+                const uint32_t raw_l = ctx->match_len[idx];
+                const uint32_t mlen  = std::min<uint32_t>(raw_l, BULATLZ_OPT_ZSTD_MAX_LEN);
+                for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= mlen; ++len) {
+                    const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
+                    d16[k] = std::min(d16[k], of16);
+                }
+                if (raw_l > BULATLZ_OPT_ZSTD_MAX_LEN) {
+                    const uint32_t lmax = std::min<uint32_t>(raw_l, BULATLZ_OPT_ZSTD_MAX_MATCH_LEN);
+                    for (uint32_t len = BULATLZ_OPT_ZSTD_LONG_MIN_LEN; len <= lmax; ++len) {
+                        const uint32_t cand = v_base + (static_cast<uint32_t>(of16) << BULATLZ_OPT_ZSTD_LEN_BITS)
+                                            + ctx->prices->ml_long_packed[len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN];
+                        const uint64_t ri = static_cast<uint64_t>(pos) + len - ctx->long_base;
+                        if (cand < ctx->long_dp[ri]) {
+                            ctx->long_dp[ri] = cand;
+                        }
+                    }
+                }
+                ++idx;
+            }
+
+            // Pending linear long-buffer entry for target pos + 34 enters the window tail
+            const uint32_t injected =
+                ctx->long_dp[static_cast<uint64_t>(pos) + BULATLZ_OPT_ZSTD_MAX_LEN - ctx->long_base];
+
+            // Scalar 2-state literal update and from_M (bit 9)
             const uint32_t cand_new = dp_M_cost + ctx->prices->ll_prices[1];
             const uint32_t cand_ext = dp_L + static_cast<uint32_t>(ctx->prices->diff_ll[litlen]);
             const uint32_t next_ll  = (litlen + 1u <= BULATLZ_OPT_ZSTD_MAX_LL) ? (litlen + 1u) : litlen;
@@ -234,7 +297,7 @@ static uint64_t opt_parser_zstd_ref_exact(bulatlz_opt_parser_zstd_ctx* ctx) noex
             const uint32_t new_ll   = from_M ? 1u : next_ll;
 
             if (ctx->best_flags != nullptr) {
-                ctx->best_flags[pos - ctx->pos_start] = static_cast<uint8_t>(
+                ctx->best_flags[pos - ctx->pos_start] = static_cast<uint16_t>(
                     (dp_M_raw & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK)
                     | (match_from_lit ? BULATLZ_OPT_ZSTD_FLAG_MATCH_FROM_L : 0u)
                     | (from_M ? BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M : 0u));
@@ -242,9 +305,9 @@ static uint64_t opt_parser_zstd_ref_exact(bulatlz_opt_parser_zstd_ctx* ctx) noex
 
             uint32_t next_dp[32];
             for (uint32_t k = 0; k < 32u; ++k) {
-                const uint32_t old_val  = (k + 1u < 32u) ? lin_dp[k + 1u] : BULATLZ_OPT_PARSER_INF32;
+                const uint32_t old_val  = (k + 1u < 32u) ? lin_dp[k + 1u] : injected;
                 const int32_t  signed_d = static_cast<int16_t>(d16[k]);
-                const uint32_t of32     = (static_cast<uint32_t>(signed_d * 32)) & 0x1FFFFFFFu;
+                const uint32_t of32     = (static_cast<uint32_t>(signed_d * 256)) & 0x1FFFFFFFu;
                 const uint32_t c        = of32 + lin_ml_packed[k];
                 next_dp[k]              = std::min(old_val, v_base + c);
             }
@@ -263,7 +326,7 @@ static uint64_t opt_parser_zstd_ref_exact(bulatlz_opt_parser_zstd_ctx* ctx) noex
         for (uint32_t o = 0; o < 32u; ++o) {
             ctx->dp[bulatlz_opt_parser_dp_slot(o)] = lin_dp[o];
         }
-        renorm_zstd_ref(*ctx);
+        renorm_zstd_ref(*ctx, pos);
         dp_M_cur = ctx->dp_M_cur;
         dp_M_p1  = ctx->dp_M_p1;
         dp_L     = ctx->dp_L;
@@ -286,23 +349,26 @@ static uint64_t opt_parser_zstd_ref_u64(const uint8_t* src,
                                         const MatchArrays& ma,
                                         const bulatlz_opt_parser_zstd_prices& prices,
                                         uint32_t min_match_len,
-                                        uint32_t max_match_len = BULATLZ_OPT_ZSTD_MAX_LEN) {
+                                        uint32_t max_match_len = BULATLZ_OPT_ZSTD_MAX_MATCH_LEN) {
     if (start >= end) {
         return 0u;
     }
     constexpr uint64_t INF64 = std::numeric_limits<uint64_t>::max() / 4u;
     const uint32_t n         = end - start;
-    std::vector<uint64_t> dp_M(static_cast<size_t>(n) + BULATLZ_OPT_ZSTD_MAX_LEN + 1u, INF64);
+    std::vector<uint64_t> dp_M(static_cast<size_t>(n) + BULATLZ_OPT_ZSTD_MAX_MATCH_LEN + 1u, INF64);
     std::vector<uint64_t> dp_L(static_cast<size_t>(n) + 1u, INF64);
     std::vector<uint32_t> litlen(static_cast<size_t>(n) + 1u, 0u);
     dp_M[0] = 0u;
 
-    uint32_t ml_price[BULATLZ_OPT_ZSTD_MAX_LEN + 1]{};
-    for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
-        ml_price[len] = prices.ml_packed[bulatlz_opt_parser_dp_slot(len - BULATLZ_OPT_ZSTD_MIN_LEN)] >> 5;
+    uint32_t ml_price[BULATLZ_OPT_ZSTD_MAX_MATCH_LEN + 1]{};
+    for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN; ++len) {
+        ml_price[len] = ((len <= BULATLZ_OPT_ZSTD_MAX_LEN)
+                             ? prices.ml_packed[bulatlz_opt_parser_dp_slot(len - BULATLZ_OPT_ZSTD_MIN_LEN)]
+                             : prices.ml_long_packed[len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN])
+                        >> BULATLZ_OPT_ZSTD_LEN_BITS;
     }
     const uint32_t eff_min = std::max(min_match_len, BULATLZ_OPT_ZSTD_MIN_LEN);
-    const uint32_t eff_max = std::min(max_match_len, BULATLZ_OPT_ZSTD_MAX_LEN);
+    const uint32_t eff_max = std::min(max_match_len, BULATLZ_OPT_ZSTD_MAX_MATCH_LEN);
 
     size_t idx = 0;
     while (idx < ma.cur.size() && ma.cur[idx] < start) {
@@ -315,7 +381,7 @@ static uint64_t opt_parser_zstd_ref_u64(const uint8_t* src,
         const uint64_t l_cost = dp_L[off];
         const uint32_t cur_ll = litlen[off];
 
-        const uint64_t base_M = (m_cost < INF64) ? (m_cost + (prices.ll_prices[0] >> 5)) : INF64;
+        const uint64_t base_M = (m_cost < INF64) ? (m_cost + (prices.ll_prices[0] >> BULATLZ_OPT_ZSTD_LEN_BITS)) : INF64;
         const uint64_t v_base = std::min(base_M, l_cost);
 
         // Matches starting at pos (clamped to <= eff_max, lengths >= eff_min)
@@ -334,21 +400,21 @@ static uint64_t opt_parser_zstd_ref_u64(const uint8_t* src,
         }
 
         // Literal edge pos -> pos + 1
-        const uint64_t cand_new = (m_cost < INF64) ? (m_cost + (prices.ll_prices[1] >> 5)) : INF64;
+        const uint64_t cand_new = (m_cost < INF64) ? (m_cost + (prices.ll_prices[1] >> BULATLZ_OPT_ZSTD_LEN_BITS)) : INF64;
         uint64_t cand_ext       = INF64;
         if (l_cost < INF64) {
-            const int64_t diff = static_cast<int64_t>(prices.diff_ll[cur_ll] / 32);
+            const int64_t diff = static_cast<int64_t>(prices.diff_ll[cur_ll] >> BULATLZ_OPT_ZSTD_LEN_BITS);
             assert(static_cast<int64_t>(l_cost) + diff >= 0);
             cand_ext = static_cast<uint64_t>(static_cast<int64_t>(l_cost) + diff);
         }
         const bool from_M = (cand_new < cand_ext);
         dp_L[off + 1u]    = (from_M ? cand_new : cand_ext)
-                          + static_cast<uint64_t>(prices.lit_prices[src[pos]] >> 5);
+                          + static_cast<uint64_t>(prices.lit_prices[src[pos]] >> BULATLZ_OPT_ZSTD_LEN_BITS);
         litlen[off + 1u]  = from_M ? 1u : std::min<uint32_t>(cur_ll + 1u, BULATLZ_OPT_ZSTD_MAX_LL);
     }
 
     const uint64_t final_M = dp_M[n];
-    const uint64_t final_L = dp_L[n] - static_cast<uint64_t>(prices.ll_prices[litlen[n]] >> 5);
+    const uint64_t final_L = dp_L[n] - static_cast<uint64_t>(prices.ll_prices[litlen[n]] >> BULATLZ_OPT_ZSTD_LEN_BITS);
     return std::min(final_M, final_L);
 }
 
@@ -364,18 +430,21 @@ static uint64_t score_zstd_sequences(const uint8_t* src_block,
     for (size_t si = 0u; si < num_seqs; ++si) {
         const bzs_sequence& s = seqs[si];
         for (uint32_t i = 0u; i < s.lit_len; ++i) {
-            cost += static_cast<uint64_t>(prices.lit_prices[src_block[pos++]] >> 5);
+            cost += static_cast<uint64_t>(prices.lit_prices[src_block[pos++]] >> BULATLZ_OPT_ZSTD_LEN_BITS);
         }
         const uint32_t ll_clamped = std::min<uint32_t>(s.lit_len, BULATLZ_OPT_ZSTD_MAX_LL);
-        cost += static_cast<uint64_t>(prices.ll_prices[ll_clamped] >> 5);
-        assert(s.match_len >= BULATLZ_OPT_ZSTD_MIN_LEN && s.match_len <= BULATLZ_OPT_ZSTD_MAX_LEN);
+        cost += static_cast<uint64_t>(prices.ll_prices[ll_clamped] >> BULATLZ_OPT_ZSTD_LEN_BITS);
+        assert(s.match_len >= BULATLZ_OPT_ZSTD_MIN_LEN && s.match_len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN);
         cost += static_cast<uint64_t>(
-            prices.ml_packed[bulatlz_opt_parser_dp_slot(s.match_len - BULATLZ_OPT_ZSTD_MIN_LEN)] >> 5);
+            ((s.match_len <= BULATLZ_OPT_ZSTD_MAX_LEN)
+                 ? prices.ml_packed[bulatlz_opt_parser_dp_slot(s.match_len - BULATLZ_OPT_ZSTD_MIN_LEN)]
+                 : prices.ml_long_packed[s.match_len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN])
+            >> BULATLZ_OPT_ZSTD_LEN_BITS);
         cost += static_cast<uint64_t>(prices.of_prices_lz[bulatlz_zstd_of_lz_index(s.offset)]);
         pos += s.match_len;
     }
     for (uint32_t i = 0u; i < last_lit_len; ++i) {
-        cost += static_cast<uint64_t>(prices.lit_prices[src_block[pos++]] >> 5);
+        cost += static_cast<uint64_t>(prices.lit_prices[src_block[pos++]] >> BULATLZ_OPT_ZSTD_LEN_BITS);
     }
     assert(pos == block_len);
     return cost;
@@ -393,11 +462,12 @@ static void check_case(const char* label,
                        const bulatlz_opt_parser_zstd_prices& prices,
                        uint32_t min_match_len,
                        bool check_u64 = true,
-                       uint32_t max_match_len = BULATLZ_OPT_ZSTD_MAX_LEN) {
+                       uint32_t max_match_len = BULATLZ_OPT_ZSTD_MAX_MATCH_LEN) {
     const uint32_t n = (end > start) ? (end - start) : 0u;
-    std::vector<uint8_t> ref_fl(n + 1u, 0xA5u);
+    std::vector<uint16_t> ref_fl(n + 1u, 0xA5A5u);
 
     bulatlz_opt_parser_zstd_ctx ref_ctx{};
+    TestZstdLongBuf ref_long;
     ref_ctx.src        = src;
     ref_ctx.match_cur  = ma_with_sentinels.cur.data();
     ref_ctx.match_pos  = ma_with_sentinels.pos.data();
@@ -407,7 +477,7 @@ static void check_case(const char* label,
     ref_ctx.pos_end    = end;
     ref_ctx.match_idx  = 0u;
     ref_ctx.best_flags = (n > 0u) ? ref_fl.data() : nullptr;
-    bulatlz_reset_opt_parser_zstd_block(&ref_ctx);
+    ref_long.init(ref_ctx, start, end);
 
     const uint64_t ref_cost = opt_parser_zstd_ref_exact(&ref_ctx);
 
@@ -432,8 +502,9 @@ static void check_case(const char* label,
     }
 
     for (const KernelEntry& ke : kKernels) {
-        std::vector<uint8_t> asm_fl(n + 1u, 0x5Au);
+        std::vector<uint16_t> asm_fl(n + 1u, 0x5A5Au);
         bulatlz_opt_parser_zstd_ctx asm_ctx{};
+        TestZstdLongBuf asm_long;
         asm_ctx.src        = src;
         asm_ctx.match_cur  = ma_with_sentinels.cur.data();
         asm_ctx.match_pos  = ma_with_sentinels.pos.data();
@@ -443,11 +514,12 @@ static void check_case(const char* label,
         asm_ctx.pos_end    = end;
         asm_ctx.match_idx  = 0u;
         asm_ctx.best_flags = (n > 0u) ? asm_fl.data() : nullptr;
-        bulatlz_reset_opt_parser_zstd_block(&asm_ctx);
+        asm_long.init(asm_ctx, start, end);
 
         const uint64_t asm_cost = ke.fn(&asm_ctx);
 
-        const bool fl_ok = (n == 0u) || (std::memcmp(asm_fl.data(), ref_fl.data(), n) == 0);
+        const bool fl_ok = (n == 0u)
+                        || (std::memcmp(asm_fl.data(), ref_fl.data(), static_cast<size_t>(n) * sizeof(uint16_t)) == 0);
         const bool ok    = (asm_cost == ref_cost)
                         && (asm_ctx.cost_base == ref_ctx.cost_base)
                         && (asm_ctx.match_idx == ref_ctx.match_idx)
@@ -455,7 +527,12 @@ static void check_case(const char* label,
                         && (asm_ctx.dp_M_p1 == ref_ctx.dp_M_p1)
                         && (asm_ctx.dp_L == ref_ctx.dp_L)
                         && (asm_ctx.litlen == ref_ctx.litlen)
+                        && (asm_ctx.long_base == ref_ctx.long_base)
+                        && (asm_ctx.long_cap == ref_ctx.long_cap)
                         && (std::memcmp(asm_ctx.dp, ref_ctx.dp, sizeof(ref_ctx.dp)) == 0)
+                        && (asm_long.data.size() == ref_long.data.size())
+                        && (std::memcmp(asm_long.data.data(), ref_long.data.data(),
+                                        ref_long.data.size() * sizeof(uint32_t)) == 0)
                         && fl_ok;
 
         if (!ok) {
@@ -475,7 +552,7 @@ static void check_case(const char* label,
             if (!fl_ok) {
                 for (uint32_t i = 0; i < n; ++i) {
                     if (asm_fl[i] != ref_fl[i]) {
-                        std::fprintf(stderr, "       best_flags[%u]: asm=0x%02X ref=0x%02X\n",
+                        std::fprintf(stderr, "       best_flags[%u]: asm=0x%04X ref=0x%04X\n",
                                      i, asm_fl[i], ref_fl[i]);
                         break;
                     }
@@ -485,9 +562,9 @@ static void check_case(const char* label,
         } else {
             // Also verify traceback cost invariant when n > 0 and matches are valid offsets in [start..end)
             if (n > 0u && start == 0u && check_u64) {
-                asm_fl[n] = static_cast<uint8_t>(asm_ctx.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
-                const uint32_t cost_M     = asm_ctx.dp_M_cur >> 5;
-                const uint32_t cost_L     = (asm_ctx.dp_L - prices.ll_prices[asm_ctx.litlen]) >> 5;
+                asm_fl[n] = static_cast<uint16_t>(asm_ctx.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
+                const uint32_t cost_M     = asm_ctx.dp_M_cur >> BULATLZ_OPT_ZSTD_LEN_BITS;
+                const uint32_t cost_L     = (asm_ctx.dp_L - prices.ll_prices[asm_ctx.litlen]) >> BULATLZ_OPT_ZSTD_LEN_BITS;
                 const bool     end_in_lit = (cost_L < cost_M);
                 TestZstdSeqBuf seqs;
                 uint32_t last_lits = 0u;
@@ -542,12 +619,12 @@ static void test_default_prices_and_of_codes() {
             bulatlz_init_zstd_default_prices(&prices, min_l, max_l);
 
             for (uint32_t b = 0u; b < 256u; ++b) {
-                assert((prices.lit_prices[b] >> 5) == ref_model.lit_price(static_cast<uint8_t>(b)));
-                assert((prices.lit_prices[b] & 31u) == 0u);
+                assert((prices.lit_prices[b] >> 8) == ref_model.lit_price(static_cast<uint8_t>(b)));
+                assert((prices.lit_prices[b] & 0xFFu) == 0u);
             }
             for (uint32_t ll = 0u; ll <= BULATLZ_OPT_ZSTD_MAX_LL; ++ll) {
-                assert((prices.ll_prices[ll] >> 5) == ref_model.ll_price(ll));
-                assert((prices.ll_prices[ll] & 31u) == 0u);
+                assert((prices.ll_prices[ll] >> 8) == ref_model.ll_price(ll));
+                assert((prices.ll_prices[ll] & 0xFFu) == 0u);
             }
             for (uint32_t ll = 0u; ll < BULATLZ_OPT_ZSTD_MAX_LL; ++ll) {
                 assert(prices.diff_ll[ll] ==
@@ -555,13 +632,16 @@ static void test_default_prices_and_of_codes() {
             }
             assert(prices.diff_ll[BULATLZ_OPT_ZSTD_MAX_LL] == 0);
 
-            for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
-                const uint32_t packed = prices.ml_packed[bulatlz_opt_parser_dp_slot(len - BULATLZ_OPT_ZSTD_MIN_LEN)];
-                assert((packed & 31u) == len - BULATLZ_OPT_ZSTD_MIN_LEN);
+            for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN; ++len) {
+                const uint32_t ml_k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
+                const uint32_t packed = (len <= BULATLZ_OPT_ZSTD_MAX_LEN)
+                                            ? prices.ml_packed[bulatlz_opt_parser_dp_slot(ml_k)]
+                                            : prices.ml_long_packed[len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN];
+                assert((packed & 0xFFu) == ml_k);
                 if (len < min_l || len > max_l) {
-                    assert(packed == (BULATLZ_OPT_PARSER_INVALID_LEN_PACKED | (len - BULATLZ_OPT_ZSTD_MIN_LEN)));
+                    assert(packed == (BULATLZ_OPT_ZSTD_INVALID_LEN_PACKED | ml_k));
                 } else {
-                    assert((packed >> 5) == ref_model.len_price(len));
+                    assert((packed >> 8) == ref_model.len_price(len));
                 }
             }
             for (uint32_t d : test_dists) {
@@ -644,6 +724,28 @@ static void test_match_counts_per_position() {
             check_case(label, src.data(), 0u, n, ma, nv, prices, 3u);
         }
     }
+
+    // >K overflow at one position with multiple long matches: exercises .slow_*
+    // together with repeated linear long-buffer relaxation at the same position.
+    {
+        const uint32_t n = 400u;
+        std::vector<uint8_t> lsrc(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            lsrc[i] = static_cast<uint8_t>((i * 31u + 5u) & 0xFFu);
+        }
+        bulatlz_opt_parser_zstd_prices lp{};
+        bulatlz_init_zstd_default_prices(&lp, 3u, 256u);
+        MatchArrays lma;
+        const uint32_t llens[] = {36u, 50u, 90u, 140u, 258u, 35u, 64u};
+        for (uint32_t m = 0u; m < sizeof(llens) / sizeof(llens[0]); ++m) {
+            const uint32_t dist = 1u + ((m * 7u) % 40u);
+            lma.push(100u, 100u - dist, llens[m]);
+        }
+        lma.push(160u, 159u, 300u); // > 258 clamp in .slow_*
+        const size_t nv = lma.cur.size();
+        lma.append_sentinels();
+        check_case("multilong_overflow_pos100", lsrc.data(), 0u, n, lma, nv, lp, 3u);
+    }
 }
 
 // =============================================================================
@@ -655,7 +757,8 @@ static void test_match_lengths() {
     const uint32_t min_lens[] = {3u, 4u, 5u};
     const uint32_t lens[]     = {
         0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 17u, 18u, 19u,
-        20u, 25u, 26u, 27u, 28u, 32u, 33u, 34u, 35u, 36u, 48u, 64u, 128u, 258u
+        20u, 25u, 26u, 27u, 28u, 32u, 33u, 34u, 35u, 36u, 48u, 64u, 127u, 128u,
+        255u, 256u, 257u, 258u, 300u, 1024u
     };
 
     for (uint32_t min_l : min_lens) {
@@ -672,6 +775,129 @@ static void test_match_lengths() {
             char label[80];
             std::snprintf(label, sizeof(label), "min_l=%u_mlen=%u", min_l, mlen);
             check_case(label, src.data(), 0u, 64u, ma, nv, prices, min_l);
+        }
+    }
+
+    // Long RLE matches (dist = 1, 2, 4) including 'A' * 4096 / 'A' * 100000 and
+    // end-of-buffer truncation (matches larger than the remaining block).
+    {
+        bulatlz_opt_parser_zstd_prices prices{};
+        bulatlz_init_zstd_default_prices(&prices, 4u, 256u);
+        for (uint32_t sz : {4096u, 100000u}) {
+            std::vector<uint8_t> run(sz, 'A');
+            const uint32_t step = (sz > 8192u) ? 1023u : 17u;
+            MatchArrays ma;
+            for (uint32_t p = 1u; p < sz; p += step) {
+                const uint32_t dist = (p >= 4u) ? 4u : 1u;
+                for (uint32_t l = 35u; l <= 258u; l += 37u) {
+                    ma.push(p, p - dist, (p % 3u == 0u) ? 256u : l);
+                }
+                ma.push(p, p - 1u, 64u);
+                ma.push(p, p - std::min<uint32_t>(p, 2u), 128u);
+            }
+            const size_t nv = ma.cur.size();
+            ma.append_sentinels();
+            char label[64];
+            std::snprintf(label, sizeof(label), "rle_long_run=%u", sz);
+            check_case(label, run.data(), 0u, sz, ma, nv, prices, 4u);
+        }
+        // Matches extending past pos_end / end-of-input must be truncated safely.
+        std::vector<uint8_t> tail(64u, 'B');
+        MatchArrays ma;
+        ma.push(60u, 59u, 256u);
+        ma.push(63u, 62u, 258u);
+        ma.append_sentinels();
+        check_case("long_match_end_of_buffer", tail.data(), 0u, 64u, ma, 2u, prices, 4u);
+
+        // Regression: disabled long lengths (> max_match_len) must never beat
+        // literals at << 8 (BULATLZ_OPT_ZSTD_INVALID_LEN_PACKED = 16384 bits).
+        for (uint32_t max_l : {34u, 64u, 256u}) {
+            bulatlz_opt_parser_zstd_prices mp{};
+            bulatlz_init_zstd_default_prices(&mp, 3u, max_l);
+            if (max_l == 34u) {
+                mp.lit_prices['A'] = (11u * BULATLZ_OPT_PARSER_BIT_SCALE) << BULATLZ_OPT_ZSTD_LEN_BITS;
+            }
+            const uint32_t mlen = (max_l == 34u) ? 200u : 258u;
+            const uint32_t n    = mlen + 2u;
+            std::vector<uint8_t> buf(n, 'A');
+            MatchArrays dma;
+            dma.push(1u, 0u, mlen);
+            dma.append_sentinels();
+            char label[64];
+            std::snprintf(label, sizeof(label), "disabled_long_match_max=%u_len=%u", max_l, mlen);
+            check_case(label, buf.data(), 0u, n, dma, 1u, mp, 3u, true, max_l);
+            for (const KernelEntry& ke : kKernels) {
+                std::vector<uint16_t> fl(n + 1u, 0u);
+                bulatlz_opt_parser_zstd_ctx ctx{};
+                TestZstdLongBuf long_buf;
+                ctx.src        = buf.data();
+                ctx.match_cur  = dma.cur.data();
+                ctx.match_pos  = dma.pos.data();
+                ctx.match_len  = dma.len.data();
+                ctx.prices     = &mp;
+                ctx.pos_start  = 0u;
+                ctx.pos_end    = n;
+                ctx.match_idx  = 0u;
+                ctx.best_flags = fl.data();
+                long_buf.init(ctx, 0u, n);
+                (void)ke.fn(&ctx);
+                const uint32_t chosen = (fl[1u + mlen] & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK) + BULATLZ_OPT_ZSTD_MIN_LEN;
+                assert(chosen <= max_l);
+                ++g_pass;
+            }
+        }
+    }
+
+    // Enabled lengths 35..258: cover all 16-lane tail counts and the final
+    // ml_long_packed[223] entry (length 258) with an explicit selection check.
+    {
+        bulatlz_opt_parser_zstd_prices p258{};
+        bulatlz_init_zstd_default_prices(&p258, 3u, BULATLZ_OPT_ZSTD_MAX_MATCH_LEN);
+        std::vector<uint8_t> lsrc(264u, 0x5Au);
+        for (uint32_t len = 35u; len <= 50u; ++len) {
+            MatchArrays ma;
+            ma.push(1u, 0u, len);
+            ma.append_sentinels();
+            char label[64];
+            std::snprintf(label, sizeof(label), "enabled_tail_len=%u", len);
+            check_case(label, lsrc.data(), 0u, len + 2u, ma, 1u, p258, 3u);
+        }
+        for (uint32_t len : {51u, 66u, 127u, 128u, 255u, 256u, 257u, 258u, 300u}) {
+            MatchArrays ma;
+            ma.push(1u, 0u, len);
+            ma.append_sentinels();
+            char label[64];
+            std::snprintf(label, sizeof(label), "enabled_len=%u", len);
+            check_case(label, lsrc.data(), 0u, std::min<uint32_t>(264u, len + 2u), ma, 1u, p258, 3u);
+        }
+
+        bulatlz_opt_parser_zstd_prices choose{};
+        std::memset(&choose, 0, sizeof(choose));
+        choose.lit_prices[0x5Au] = (16u * BULATLZ_OPT_PARSER_BIT_SCALE) << BULATLZ_OPT_ZSTD_LEN_BITS;
+        choose.ml_long_packed[258u - BULATLZ_OPT_ZSTD_LONG_MIN_LEN] = (258u - BULATLZ_OPT_ZSTD_MIN_LEN);
+        std::vector<uint8_t> cbuf(260u, 0x5Au);
+        MatchArrays cma;
+        cma.push(1u, 0u, 258u);
+        cma.append_sentinels();
+        check_case("enabled_long_match_len=258", cbuf.data(), 0u, 260u, cma, 1u, choose, 3u);
+        for (const KernelEntry& ke : kKernels) {
+            std::vector<uint16_t> fl(261u, 0u);
+            bulatlz_opt_parser_zstd_ctx ctx{};
+            TestZstdLongBuf long_buf;
+            ctx.src        = cbuf.data();
+            ctx.match_cur  = cma.cur.data();
+            ctx.match_pos  = cma.pos.data();
+            ctx.match_len  = cma.len.data();
+            ctx.prices     = &choose;
+            ctx.pos_start  = 0u;
+            ctx.pos_end    = 260u;
+            ctx.match_idx  = 0u;
+            ctx.best_flags = fl.data();
+            long_buf.init(ctx, 0u, 260u);
+            (void)ke.fn(&ctx);
+            const uint32_t chosen = (fl[259u] & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK) + BULATLZ_OPT_ZSTD_MIN_LEN;
+            assert(chosen == 258u);
+            ++g_pass;
         }
     }
 }
@@ -764,12 +990,12 @@ static void test_negative_diff_ll_and_clamping() {
         bulatlz_opt_parser_zstd_prices prices{};
         bulatlz_init_zstd_default_prices(&prices, 3u, 256u);
         for (uint32_t b = 0u; b < 256u; ++b) {
-            prices.lit_prices[b] = (b & 1u) ? (64u << 5) : 0u; // half of bytes cost 0 bits!
+            prices.lit_prices[b] = (b & 1u) ? (64u << 8) : 0u; // half of bytes cost 0 bits!
         }
         // Sawtooth ll_prices with sharp negative drops (-4000 units = -15.6 bits!)
         for (uint32_t k = 0u; k <= BULATLZ_OPT_ZSTD_MAX_LL; ++k) {
             const uint32_t p = ((k % 4u) == 0u) ? 4000u : ((k % 4u) == 1u ? 4500u : ((k % 4u) == 2u ? 50u : 2000u));
-            prices.ll_prices[k] = p << 5;
+            prices.ll_prices[k] = p << 8;
         }
         bulatlz_rebuild_zstd_diff_ll(&prices);
 
@@ -794,15 +1020,16 @@ static void test_negative_diff_ll_and_clamping() {
                                                                       {ma.len.begin(), ma.len.begin() + static_cast<ptrdiff_t>(nv)}},
                                                           prices, 3u);
         for (const KernelEntry& ke : kKernels) {
-            std::vector<uint8_t> fl(320u);
+            std::vector<uint16_t> fl(320u);
             bulatlz_opt_parser_zstd_ctx ctx{};
+            TestZstdLongBuf long_buf;
             ctx.src       = src.data();
             ctx.match_cur = ma.cur.data();
             ctx.match_pos = ma.pos.data();
             ctx.match_len = ma.len.data();
             ctx.prices    = &prices;
             ctx.match_idx = 0u;
-            bulatlz_reset_opt_parser_zstd_block(&ctx);
+            long_buf.init(ctx, 0u, 320u);
 
             uint64_t cost = 0u;
             for (uint32_t p = 0u; p < 320u; ++p) {
@@ -827,9 +1054,10 @@ static void test_negative_diff_ll_and_clamping() {
         check_case("literal_run_350_clamped", src.data(), 0u, 350u, ma, 0u, prices, 4u);
 
         // Verify exact cost = 350 * lit_price (ZERO ll_price charged on trailing literals!)
-        const uint64_t expected = 350ULL * (prices.lit_prices[0x42u] >> 5);
+        const uint64_t expected = 350ULL * (prices.lit_prices[0x42u] >> 8);
         bulatlz_opt_parser_zstd_ctx ctx{};
-        std::vector<uint8_t> fl(350u);
+        TestZstdLongBuf long_buf;
+        std::vector<uint16_t> fl(350u);
         ctx.src        = src.data();
         ctx.match_cur  = ma.cur.data();
         ctx.match_pos  = ma.pos.data();
@@ -839,7 +1067,7 @@ static void test_negative_diff_ll_and_clamping() {
         ctx.pos_end    = 350u;
         ctx.match_idx  = 0u;
         ctx.best_flags = fl.data();
-        bulatlz_reset_opt_parser_zstd_block(&ctx);
+        long_buf.init(ctx, 0u, 350u);
         const uint64_t got = bulatlz_asm_opt_parser_zstd_k3_avx2(&ctx);
         assert(got == expected);
         assert(ctx.litlen == BULATLZ_OPT_ZSTD_MAX_LL);
@@ -854,12 +1082,12 @@ static void test_renormalization_and_streaming() {
     bulatlz_opt_parser_zstd_prices prices{};
     bulatlz_init_zstd_default_prices(&prices, 4u, 256u);
     // Include realistic non-monotonic ll_prices so negative diff_ll is active across renorm!
-    prices.ll_prices[1] = 1600u << 5;
-    prices.ll_prices[4] = 900u << 5;
-    prices.ll_prices[8] = 700u << 5;
+    prices.ll_prices[1] = 1600u << 8;
+    prices.ll_prices[4] = 900u << 8;
+    prices.ll_prices[8] = 700u << 8;
     bulatlz_rebuild_zstd_diff_ll(&prices);
 
-    const uint32_t chunk_sizes[] = {4095u, 4096u, 4097u, 8191u, 8192u, 8193u};
+    const uint32_t chunk_sizes[] = {511u, 512u, 513u, 4095u, 4096u, 4097u, 8191u, 8192u, 8193u};
     XorShift64 rng(0xCAFEBABE12345678ULL);
 
     for (uint32_t n : chunk_sizes) {
@@ -909,10 +1137,11 @@ static void test_renormalization_and_streaming() {
     const uint64_t u64_cost = opt_parser_zstd_ref_u64(src.data(), 0u, N, ma_plain, prices, 4u);
 
     for (const KernelEntry& ke : kKernels) {
-        std::vector<uint8_t> single_fl(N, 0xCCu);
-        std::vector<uint8_t> stream_fl(N, 0x33u);
+        std::vector<uint16_t> single_fl(N, 0xCCCCu);
+        std::vector<uint16_t> stream_fl(N, 0x3333u);
 
         bulatlz_opt_parser_zstd_ctx single{};
+        TestZstdLongBuf single_long;
         single.src        = src.data();
         single.match_cur  = ma.cur.data();
         single.match_pos  = ma.pos.data();
@@ -922,17 +1151,18 @@ static void test_renormalization_and_streaming() {
         single.pos_end    = N;
         single.match_idx  = 0u;
         single.best_flags = single_fl.data();
-        bulatlz_reset_opt_parser_zstd_block(&single);
+        single_long.init(single, 0u, N);
         const uint64_t single_cost = ke.fn(&single);
 
         bulatlz_opt_parser_zstd_ctx stream{};
+        TestZstdLongBuf stream_long;
         stream.src       = src.data();
         stream.match_cur = ma.cur.data();
         stream.match_pos = ma.pos.data();
         stream.match_len = ma.len.data();
         stream.prices    = &prices;
         stream.match_idx = 0u;
-        bulatlz_reset_opt_parser_zstd_block(&stream);
+        stream_long.init(stream, 0u, N);
 
         const uint32_t steps[] = {1u, 2u, 3u, 7u, 17u, 31u, 32u, 33u, 100u, 4095u, 4096u, 4097u, 5133u};
         uint32_t pos           = 0u;
@@ -948,7 +1178,7 @@ static void test_renormalization_and_streaming() {
             pos                 = nxt;
         }
 
-        const bool fl_ok = (std::memcmp(single_fl.data(), stream_fl.data(), N) == 0);
+        const bool fl_ok = (std::memcmp(single_fl.data(), stream_fl.data(), static_cast<size_t>(N) * sizeof(uint16_t)) == 0);
         const bool ok    = (single_cost == u64_cost)
                         && (stream_cost == u64_cost)
                         && (single.match_idx == nv)
@@ -958,7 +1188,10 @@ static void test_renormalization_and_streaming() {
                         && (single.dp_M_p1 == stream.dp_M_p1)
                         && (single.dp_L == stream.dp_L)
                         && (single.litlen == stream.litlen)
+                        && (single.long_base == stream.long_base)
+                        && (single.long_cap == stream.long_cap)
                         && (std::memcmp(single.dp, stream.dp, sizeof(single.dp)) == 0)
+                        && zstd_long_live_equal(single, single_long.data, stream, stream_long.data, N)
                         && fl_ok;
         if (!ok) {
             std::fprintf(stderr,
@@ -970,6 +1203,233 @@ static void test_renormalization_and_streaming() {
                          single.match_idx, stream.match_idx, nv, fl_ok ? 1 : 0);
             ++g_fail;
         } else {
+            ++g_pass;
+        }
+    }
+
+    // Regression: pending long-buffer entries are part of the DP frontier and
+    // can be cheaper than active states under non-monotonic prices. Chunked calls
+    // renormalize before the target enters the 32-position window, so renorm min
+    // must include the pending long-buffer window (otherwise the pending entry underflows and is lost).
+    {
+        bulatlz_opt_parser_zstd_prices lp{};
+        std::memset(&lp, 0, sizeof(lp));
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            lp.lit_prices[b] = 2816u << 8;
+        }
+        for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
+            const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
+            lp.ml_packed[bulatlz_opt_parser_dp_slot(k)] = (2816u << 8) | k;
+        }
+        for (uint32_t len = BULATLZ_OPT_ZSTD_LONG_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN; ++len) {
+            lp.ml_long_packed[len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN] = len - BULATLZ_OPT_ZSTD_MIN_LEN; // price 0
+        }
+        std::vector<uint8_t> src(300u, 'A');
+        MatchArrays ma;
+        ma.push(1u, 0u, 258u);
+        const size_t nv = ma.cur.size();
+        MatchArrays plain = ma;
+        ma.append_sentinels();
+        const uint64_t u64c = opt_parser_zstd_ref_u64(src.data(), 0u, 300u, plain, lp, 3u);
+        check_case("renorm_long_buffer_nonmonotonic", src.data(), 0u, 300u, ma, nv, lp, 3u);
+        for (const KernelEntry& ke : kKernels) {
+            std::vector<uint16_t> sfl(300u, 0u), cfl(300u, 0u);
+            bulatlz_opt_parser_zstd_ctx sc{}, cc{};
+            TestZstdLongBuf sc_long, cc_long;
+            auto init_ctx = [&](bulatlz_opt_parser_zstd_ctx& c, TestZstdLongBuf& lb, uint16_t* fl) {
+                c.src        = src.data();
+                c.match_cur  = ma.cur.data();
+                c.match_pos  = ma.pos.data();
+                c.match_len  = ma.len.data();
+                c.prices     = &lp;
+                c.best_flags = fl;
+                c.match_idx  = 0u;
+                lb.init(c, 0u, 300u);
+            };
+            init_ctx(sc, sc_long, sfl.data());
+            init_ctx(cc, cc_long, cfl.data());
+            sc.pos_start = 0u;
+            sc.pos_end   = 300u;
+            const uint64_t scost = ke.fn(&sc);
+            cc.pos_start = 0u;
+            cc.pos_end   = 2u;
+            uint64_t ccost = ke.fn(&cc);
+            for (uint32_t p = 2u; p < 300u; ++p) {
+                cc.pos_start  = p;
+                cc.pos_end    = p + 1u;
+                cc.best_flags = cfl.data() + p;
+                ccost         = ke.fn(&cc);
+            }
+            const bool ok = (scost == u64c) && (ccost == u64c) && (sfl == cfl)
+                         && (sc.cost_base == cc.cost_base)
+                         && (sc.dp_M_cur == cc.dp_M_cur) && (sc.dp_M_p1 == cc.dp_M_p1)
+                         && (sc.dp_L == cc.dp_L) && (sc.litlen == cc.litlen)
+                         && (sc.long_base == cc.long_base) && (sc.long_cap == cc.long_cap)
+                         && (std::memcmp(sc.dp, cc.dp, sizeof(sc.dp)) == 0)
+                         && zstd_long_live_equal(sc, sc_long.data, cc, cc_long.data, 300u);
+            if (!ok) {
+                std::fprintf(stderr,
+                             "[FAIL] renorm_long_buffer (%s): single=%llu stream=%llu u64=%llu\n",
+                             ke.name,
+                             static_cast<unsigned long long>(scost),
+                             static_cast<unsigned long long>(ccost),
+                             static_cast<unsigned long long>(u64c));
+                ++g_fail;
+            } else {
+                ++g_pass;
+            }
+        }
+    }
+
+    // Linear long-buffer reset between blocks: stale pending entries from block 1
+    // (including entries overlapping block 2's injection window after rebasing)
+    // must not leak when the same workspace buffer is reused with a new long_base.
+    {
+        const uint32_t blen = 600u;
+        bulatlz_opt_parser_zstd_prices rp{};
+        bulatlz_init_zstd_default_prices(&rp, 4u, 256u);
+        auto build_block = [&](uint32_t base, std::vector<uint8_t>& bsrc, MatchArrays& bma) {
+            bsrc.assign(blen, 0u);
+            for (uint32_t i = 0u; i < blen; ++i) {
+                bsrc[i] = static_cast<uint8_t>((i * 29u + base * 3u + 7u) & 0xFFu);
+            }
+            for (uint32_t p = 8u; p < blen - 40u; p += 37u) {
+                const uint32_t dist = 1u + (p % 5u);
+                const uint32_t len  = (p % 3u == 0u) ? 258u : ((p % 3u == 1u) ? 140u : 64u);
+                bma.push(base + p, base + p - dist, len);
+            }
+        };
+        std::vector<uint8_t> src1, src2;
+        MatchArrays ma1, ma2;
+        build_block(0u, src1, ma1);
+        build_block(blen, src2, ma2);
+        const size_t nv1 = ma1.cur.size();
+        const size_t nv2 = ma2.cur.size();
+        ma1.append_sentinels();
+        ma2.append_sentinels();
+
+        bulatlz_opt_parser_zstd_ctx reused{};
+        TestZstdLongBuf reused_long;
+        reused.src       = src1.data();
+        reused.match_cur = ma1.cur.data();
+        reused.match_pos = ma1.pos.data();
+        reused.match_len = ma1.len.data();
+        reused.prices    = &rp;
+        reused.pos_start = 0u;
+        reused.pos_end   = blen;
+        reused.match_idx = 0u;
+        std::vector<uint16_t> fl1(blen + 1u, 0u);
+        reused.best_flags = fl1.data();
+        reused_long.init(reused, 0u, blen);
+        const uint64_t cost1 = bulatlz_asm_opt_parser_zstd_k3_avx2(&reused);
+        assert(cost1 > 0u);
+        // Reuse the same long buffer for block 2: rebase to blen and reset.
+        reused.match_cur = ma2.cur.data();
+        reused.match_pos = ma2.pos.data();
+        reused.match_len = ma2.len.data();
+        reused.pos_start = blen;
+        reused.pos_end   = 2u * blen;
+        reused.match_idx = 0u;
+        std::vector<uint16_t> fl2r(blen + 1u, 0u), fl2f(blen + 1u, 0u);
+        reused.best_flags = fl2r.data();
+        reused_long.init(reused, blen, 2u * blen);
+        const uint64_t cost2_r = bulatlz_asm_opt_parser_zstd_k3_avx2(&reused);
+
+        bulatlz_opt_parser_zstd_ctx fresh{};
+        TestZstdLongBuf fresh_long;
+        fresh.src       = src2.data() - static_cast<uintptr_t>(blen);
+        fresh.match_cur = ma2.cur.data();
+        fresh.match_pos = ma2.pos.data();
+        fresh.match_len = ma2.len.data();
+        fresh.prices    = &rp;
+        fresh.pos_start = blen;
+        fresh.pos_end   = 2u * blen;
+        fresh.match_idx = 0u;
+        fresh.best_flags = fl2f.data();
+        fresh_long.init(fresh, blen, 2u * blen);
+        const uint64_t cost2_f = bulatlz_asm_opt_parser_zstd_k3_avx2(&fresh);
+
+        const bool ok = (cost2_r == cost2_f)
+                     && (fl2r == fl2f)
+                     && (reused.cost_base == fresh.cost_base)
+                     && (reused.dp_M_cur == fresh.dp_M_cur) && (reused.dp_M_p1 == fresh.dp_M_p1)
+                     && (reused.dp_L == fresh.dp_L) && (reused.litlen == fresh.litlen)
+                     && (reused.long_base == fresh.long_base) && (reused.long_cap == fresh.long_cap)
+                     && (std::memcmp(reused.dp, fresh.dp, sizeof(reused.dp)) == 0)
+                     && (reused_long.data.size() == fresh_long.data.size())
+                     && (std::memcmp(reused_long.data.data(), fresh_long.data.data(),
+                                     fresh_long.data.size() * sizeof(uint32_t)) == 0);
+        if (!ok) {
+            std::fprintf(stderr, "[FAIL] reset_reuse_linear_long: reused=%llu fresh=%llu base=%llu/%llu\n",
+                         static_cast<unsigned long long>(cost2_r),
+                         static_cast<unsigned long long>(cost2_f),
+                         static_cast<unsigned long long>(reused.cost_base),
+                         static_cast<unsigned long long>(fresh.cost_base));
+            ++g_fail;
+        } else {
+            ++g_pass;
+        }
+        check_case("reset_reuse_block2_ref", src2.data() - static_cast<uintptr_t>(blen),
+                   blen, 2u * blen, ma2, nv2, rp, 4u);
+        (void)nv1;
+    }
+
+    // Regression: uint32_t headroom across 4096 high-cost (14-bit) literals
+    // with OPT_ZSTD_RENORM_CHUNK = 512, and 64-bit linear long-buffer indexing at
+    // pos_end = UINT32_MAX - 1.
+    {
+        bulatlz_opt_parser_zstd_prices hp{};
+        bulatlz_init_zstd_default_prices(&hp, 5u, 256u);
+        hp.lit_prices[0x42u] = (14u * BULATLZ_OPT_PARSER_BIT_SCALE) << BULATLZ_OPT_ZSTD_LEN_BITS;
+        std::vector<uint8_t> hsrc(4096u, 0x42u);
+        MatchArrays hma;
+        hma.append_sentinels();
+        check_case("renorm_headroom_14bit_4096", hsrc.data(), 0u, 4096u, hma, 0u, hp, 5u);
+
+        // Combine 14-bit literals with a pinned enabled long match, a disabled
+        // long slot (INVALID_LEN_PACKED), and a >258 clamped match.
+        bulatlz_opt_parser_zstd_prices hp_long{};
+        bulatlz_init_zstd_default_prices(&hp_long, 5u, BULATLZ_OPT_ZSTD_MAX_MATCH_LEN);
+        hp_long.lit_prices[0x42u] = (14u * BULATLZ_OPT_PARSER_BIT_SCALE) << BULATLZ_OPT_ZSTD_LEN_BITS;
+        hp_long.ml_long_packed[258u - BULATLZ_OPT_ZSTD_LONG_MIN_LEN] = (258u - BULATLZ_OPT_ZSTD_MIN_LEN);
+        hp_long.ml_long_packed[257u - BULATLZ_OPT_ZSTD_LONG_MIN_LEN] =
+            BULATLZ_OPT_ZSTD_INVALID_LEN_PACKED | (257u - BULATLZ_OPT_ZSTD_MIN_LEN);
+        MatchArrays hml;
+        hml.push(1u, 0u, 258u);
+        hml.push(100u, 99u, 257u);
+        hml.push(200u, 199u, 300u);
+        hml.append_sentinels();
+        check_case("renorm_headroom_14bit_4096_pinned_long", hsrc.data(), 0u, 4096u, hml, 3u,
+                   hp_long, 5u);
+
+        constexpr uint32_t kBase = UINT32_MAX - 10u;
+        constexpr uint32_t kLen  = 9u; // pos_end = UINT32_MAX - 1
+        std::vector<uint8_t> wraw(kLen, 'A');
+        MatchArrays wma;
+        wma.push(UINT32_MAX - 2u, UINT32_MAX - 3u, 64u);
+        wma.append_sentinels();
+        bulatlz_opt_parser_zstd_prices wp{};
+        bulatlz_init_zstd_default_prices(&wp, 5u, 256u);
+        for (const KernelEntry& ke : kKernels) {
+            std::vector<uint16_t> fl(kLen + 1u, 0u);
+            bulatlz_opt_parser_zstd_ctx ctx{};
+            TestZstdLongBuf long_buf;
+            ctx.src        = wraw.data() - static_cast<uintptr_t>(kBase);
+            ctx.match_cur  = wma.cur.data();
+            ctx.match_pos  = wma.pos.data();
+            ctx.match_len  = wma.len.data();
+            ctx.prices     = &wp;
+            ctx.pos_start  = kBase;
+            ctx.pos_end    = kBase + kLen;
+            ctx.match_idx  = 0u;
+            ctx.best_flags = fl.data();
+            long_buf.init(ctx, kBase, kBase + kLen);
+            (void)ke.fn(&ctx);
+            // First pending long target (pos UINT32_MAX-2 + 35) lands at index 43
+            // relative to long_base = UINT32_MAX-10 and must be finite.
+            assert(ctx.long_cap == kLen + BULATLZ_OPT_ZSTD_MAX_MATCH_LEN);
+            assert(ctx.long_dp[43u] != BULATLZ_OPT_PARSER_INF32);
+            assert(ctx.long_dp[ctx.long_cap - 1u] == BULATLZ_OPT_PARSER_INF32);
             ++g_pass;
         }
     }
@@ -986,12 +1446,12 @@ public:
         cur_ll_      = 0u;
     }
 
-    inline uint32_t lit_price(uint8_t b) const noexcept { return prices_.lit_prices[b] >> 5; }
+    inline uint32_t lit_price(uint8_t b) const noexcept { return prices_.lit_prices[b] >> 8; }
     inline uint32_t ll_price(uint32_t ll) const noexcept {
-        return prices_.ll_prices[std::min<uint32_t>(ll, BULATLZ_OPT_ZSTD_MAX_LL)] >> 5;
+        return prices_.ll_prices[std::min<uint32_t>(ll, BULATLZ_OPT_ZSTD_MAX_LL)] >> 8;
     }
     inline uint32_t len_price(uint32_t len) const noexcept {
-        return prices_.ml_packed[bulatlz_opt_parser_dp_slot(len - BULATLZ_OPT_ZSTD_MIN_LEN)] >> 5;
+        return prices_.ml_packed[bulatlz_opt_parser_dp_slot(len - BULATLZ_OPT_ZSTD_MIN_LEN)] >> 8;
     }
     inline uint32_t dist_price(uint32_t dist) const noexcept {
         return prices_.of_prices_lz[bulatlz_zstd_of_lz_index(dist)];
@@ -1028,16 +1488,16 @@ static void test_two_state_strictly_beats_one_state() {
     bulatlz_opt_parser_zstd_prices prices{};
     std::memset(&prices, 0, sizeof(prices));
     for (uint32_t b = 0u; b < 256u; ++b) {
-        prices.lit_prices[b] = 400u << 5;
+        prices.lit_prices[b] = 400u << 8;
     }
-    prices.ll_prices[0] = 50u << 5;
+    prices.ll_prices[0] = 50u << 8;
     for (uint32_t k = 1u; k <= BULATLZ_OPT_ZSTD_MAX_LL; ++k) {
-        prices.ll_prices[k] = 1000u << 5;
+        prices.ll_prices[k] = 1000u << 8;
     }
     bulatlz_rebuild_zstd_diff_ll(&prices);
     for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
         const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
-        prices.ml_packed[bulatlz_opt_parser_dp_slot(k)] = (40u << 5) | k;
+        prices.ml_packed[bulatlz_opt_parser_dp_slot(k)] = (40u << 8) | k;
     }
     for (uint32_t i = 0u; i < 64u; ++i) {
         prices.of_prices_lz[i] = 1100u; // dist 1..4 (code 2) = 1100; dist 5..12 (code 3) = 60
@@ -1075,8 +1535,9 @@ static void test_two_state_strictly_beats_one_state() {
     const uint64_t cost_1state = one_state.model().total_price();
 
     // Run 2-state AVX2 Zstd Pass 3
-    std::vector<uint8_t> fl(src.size() + 1u);
+    std::vector<uint16_t> fl(src.size() + 1u);
     bulatlz_opt_parser_zstd_ctx ctx{};
+    TestZstdLongBuf long_buf;
     ctx.src        = src.data();
     ctx.match_cur  = ma.cur.data();
     ctx.match_pos  = ma.pos.data();
@@ -1086,7 +1547,7 @@ static void test_two_state_strictly_beats_one_state() {
     ctx.pos_end    = static_cast<uint32_t>(src.size());
     ctx.match_idx  = 0u;
     ctx.best_flags = fl.data();
-    bulatlz_reset_opt_parser_zstd_block(&ctx);
+    long_buf.init(ctx, 0u, static_cast<uint32_t>(src.size()));
     const uint64_t cost_2state = bulatlz_asm_opt_parser_zstd_k3_avx2(&ctx);
 
     assert(cost_1state == 4040u);
@@ -1121,7 +1582,7 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
     };
 
     constexpr uint32_t kSize    = 40000u;
-    constexpr uint32_t kMaxLen  = 256u;
+    constexpr uint32_t kMaxLen  = 258u;
     constexpr uint32_t kOverrun = kMaxLen + 128u;
     std::vector<uint8_t> buf(kSize + kOverrun);
     XorShift64 rng(0x9E3779B97F4A7C15ULL);
@@ -1184,14 +1645,14 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
             uint32_t* const out_len   = matches.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
 
             bulatlz_opt_parser_zstd_ctx c3{};
+            TestZstdLongBuf c3_long;
             c3.src       = buf.data();
             c3.match_cur = out_cur;
             c3.match_pos = out_match;
             c3.match_len = out_len;
             c3.prices    = &prices;
-            bulatlz_reset_opt_parser_zstd_block(&c3);
 
-            std::vector<uint8_t> flags(c.block_size + 1u);
+            std::vector<uint16_t> flags(c.block_size + 1u);
             TestMatchBuf blk_matches;
             TestZstdSeqBuf block_seqs;
 
@@ -1201,14 +1662,15 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
             uint32_t block_start    = 0u;
             uint32_t parsed_pos     = 0u;
             uint32_t next_block_end = std::min<uint32_t>(c.block_size, test_size);
+            c3_long.init(c3, block_start, next_block_end);
 
             auto finish_block = [&](uint64_t block_cost) {
                 total_cost += block_cost;
                 const uint32_t block_len  = next_block_end - block_start;
                 const bool     is_final   = (next_block_end == test_size);
-                flags[block_len]          = static_cast<uint8_t>(c3.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
-                const uint32_t cost_M     = c3.dp_M_cur >> 5;
-                const uint32_t cost_L     = (c3.dp_L - prices.ll_prices[c3.litlen]) >> 5;
+                flags[block_len]          = static_cast<uint16_t>(c3.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
+                const uint32_t cost_M     = c3.dp_M_cur >> 8;
+                const uint32_t cost_L     = (c3.dp_L - prices.ll_prices[c3.litlen]) >> 8;
                 const bool     end_in_lit = (cost_L < cost_M);
 
                 uint32_t last_lits = 0u;
@@ -1231,7 +1693,7 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
                     const bzs_sequence& s = block_seqs.buf.data[si];
                     vpos += s.lit_len;
                     assert(s.offset >= 1u && s.offset <= c.dictsize && s.offset <= vpos);
-                    assert(s.match_len >= c.N && s.match_len <= BULATLZ_OPT_ZSTD_MAX_LEN);
+                    assert(s.match_len >= c.N && s.match_len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN);
                     assert(std::memcmp(buf.data() + vpos, buf.data() + vpos - s.offset, s.match_len) == 0);
                     vpos += s.match_len;
                 }
@@ -1249,9 +1711,9 @@ static void test_end_to_end_pass1_pass2_traceback_roundtrip() {
                 blk_matches.clear();
 
                 if (parsed_pos < test_size) {
-                    bulatlz_reset_opt_parser_zstd_block(&c3);
                     block_start    = parsed_pos;
                     next_block_end = std::min<uint32_t>(parsed_pos + c.block_size, test_size);
+                    c3_long.init(c3, block_start, next_block_end);
                 }
             };
 
@@ -1368,10 +1830,10 @@ static void test_random_fuzz() {
         bulatlz_opt_parser_zstd_prices prices{};
         bulatlz_init_zstd_default_prices(&prices, min_l, 256u);
         for (uint32_t b = 0u; b < 256u; ++b) {
-            prices.lit_prices[b] = (rng.u32() % 2800u) << 5;
+            prices.lit_prices[b] = (rng.u32() % 2800u) << 8;
         }
         for (uint32_t k = 0u; k <= BULATLZ_OPT_ZSTD_MAX_LL; ++k) {
-            prices.ll_prices[k] = (rng.u32() % 3500u) << 5; // strongly non-monotonic!
+            prices.ll_prices[k] = (rng.u32() % 3500u) << 8; // strongly non-monotonic!
         }
         bulatlz_rebuild_zstd_diff_ll(&prices);
         for (uint32_t c = 2u; c < 32u; ++c) {
@@ -1380,7 +1842,12 @@ static void test_random_fuzz() {
         prices.of_prices_lz[31u] = prices.of_prices_lz[32u];
         for (uint32_t len = min_l; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
             const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
-            prices.ml_packed[bulatlz_opt_parser_dp_slot(k)] = ((50u + (rng.u32() % 2800u)) << 5) | k;
+            prices.ml_packed[bulatlz_opt_parser_dp_slot(k)] = ((50u + (rng.u32() % 2800u)) << 8) | k;
+        }
+        for (uint32_t len = BULATLZ_OPT_ZSTD_LONG_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN; ++len) {
+            const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
+            prices.ml_long_packed[len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN] =
+                ((50u + (rng.u32() % 2800u)) << 8) | k;
         }
 
         std::vector<uint8_t> src(n);
@@ -1407,6 +1874,64 @@ static void test_random_fuzz() {
         std::snprintf(label, sizeof(label), "fuzz_trial=%u_min=%u_n=%u", trial, min_l, n);
         check_case(label, src.data(), 0u, n, ma, nv, prices, min_l);
     }
+
+    // Long-match fuzz: lengths 35..258, >258 clamp, multiple long matches per
+    // position, and all 16-lane tail residues with streaming-capable buffers.
+    for (uint32_t trial = 0u; trial < 20u; ++trial) {
+        const uint32_t min_l = 3u + (trial % 3u);
+        const uint32_t n     = 256u + (rng.u32() % 1025u);
+        bulatlz_opt_parser_zstd_prices prices{};
+        bulatlz_init_zstd_default_prices(&prices, min_l, 258u);
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            prices.lit_prices[b] = (rng.u32() % 2800u) << 8;
+        }
+        for (uint32_t k = 0u; k <= BULATLZ_OPT_ZSTD_MAX_LL; ++k) {
+            prices.ll_prices[k] = (rng.u32() % 3500u) << 8;
+        }
+        bulatlz_rebuild_zstd_diff_ll(&prices);
+        for (uint32_t c = 2u; c < 32u; ++c) {
+            prices.of_prices_lz[63u - c] = static_cast<uint16_t>(100u + (rng.u32() % 8000u));
+        }
+        prices.of_prices_lz[31u] = prices.of_prices_lz[32u];
+        for (uint32_t len = min_l; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
+            const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
+            prices.ml_packed[bulatlz_opt_parser_dp_slot(k)] = ((50u + (rng.u32() % 2800u)) << 8) | k;
+        }
+        for (uint32_t len = BULATLZ_OPT_ZSTD_LONG_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN; ++len) {
+            const uint32_t k = len - BULATLZ_OPT_ZSTD_MIN_LEN;
+            prices.ml_long_packed[len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN] =
+                ((50u + (rng.u32() % 2800u)) << 8) | k;
+        }
+        std::vector<uint8_t> src(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            src[i] = static_cast<uint8_t>(rng.u32());
+        }
+        MatchArrays ma;
+        for (uint32_t p = 1u; p < n; ++p) {
+            if ((rng.u32() & 1u) != 0u) {
+                continue;
+            }
+            const uint32_t cnt = 1u + (rng.u32() % ((p % 11u == 0u) ? 10u : 3u));
+            for (uint32_t m = 0u; m < cnt; ++m) {
+                const uint32_t dist = 1u + (rng.u32() % p);
+                const uint32_t r    = rng.u32();
+                uint32_t len;
+                if ((r & 3u) == 0u) {
+                    len = 35u + (rng.u32() % BULATLZ_OPT_ZSTD_LONG_COUNT);
+                } else if ((r & 7u) == 1u) {
+                    len = 259u + (rng.u32() % 64u);
+                } else {
+                    len = 1u + (rng.u32() % 48u);
+                }
+                ma.push(p, p - dist, len);
+            }
+        }
+        const size_t nv = ma.cur.size();
+        ma.append_sentinels();
+        char label[80];
+        std::snprintf(label, sizeof(label), "fuzz_long_trial=%u_min=%u_n=%u", trial, min_l, n);
+        check_case(label, src.data(), 0u, n, ma, nv, prices, min_l);
+    }
 }
 
 // =============================================================================
@@ -1419,12 +1944,12 @@ static void verify_prices_equal_ref(const char* label,
                                     uint32_t max_l) {
     bool ok = true;
     for (uint32_t b = 0u; b < 256u; ++b) {
-        if (got.lit_prices[b] != (ref.lit_price(static_cast<uint8_t>(b)) << 5)) {
+        if (got.lit_prices[b] != (ref.lit_price(static_cast<uint8_t>(b)) << 8)) {
             ok = false;
         }
     }
     for (uint32_t k = 0u; k <= BULATLZ_OPT_ZSTD_MAX_LL; ++k) {
-        if (got.ll_prices[k] != (ref.ll_price(k) << 5)) {
+        if (got.ll_prices[k] != (ref.ll_price(k) << 8)) {
             ok = false;
         }
         const int32_t exp_diff = (k < BULATLZ_OPT_ZSTD_MAX_LL)
@@ -1435,12 +1960,14 @@ static void verify_prices_equal_ref(const char* label,
             ok = false;
         }
     }
-    for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_LEN; ++len) {
+    for (uint32_t len = BULATLZ_OPT_ZSTD_MIN_LEN; len <= BULATLZ_OPT_ZSTD_MAX_MATCH_LEN; ++len) {
         const uint32_t k      = len - BULATLZ_OPT_ZSTD_MIN_LEN;
-        const uint32_t packed = got.ml_packed[bulatlz_opt_parser_dp_slot(k)];
+        const uint32_t packed = (len <= BULATLZ_OPT_ZSTD_MAX_LEN)
+                                    ? got.ml_packed[bulatlz_opt_parser_dp_slot(k)]
+                                    : got.ml_long_packed[len - BULATLZ_OPT_ZSTD_LONG_MIN_LEN];
         const uint32_t exp    = (len < min_l || len > max_l)
-                                    ? (BULATLZ_OPT_PARSER_INVALID_LEN_PACKED | k)
-                                    : ((ref.len_price(len) << 5) | k);
+                                    ? (BULATLZ_OPT_ZSTD_INVALID_LEN_PACKED | k)
+                                    : ((ref.len_price(len) << 8) | k);
         if (packed != exp) {
             ok = false;
         }
@@ -1466,7 +1993,7 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
     // 11a. Bit-exact parity between bulatlz_zstd_adaptive_price_state and lz::engine::ZstdPriceModel across 6 blocks
     {
         constexpr uint32_t kMinL = 4u;
-        constexpr uint32_t kMaxL = 256u;
+        constexpr uint32_t kMaxL = 258u;
         bulatlz_opt_parser_zstd_prices got{};
         bulatlz_zstd_adaptive_price_state adapt{};
         bulatlz_zstd_adaptive_price_init(&adapt, &got, kMinL, kMaxL);
@@ -1499,16 +2026,19 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
         };
 
         // Block 1: skewed text with matches and varied litlen (including > 64)
+        // plus enabled match lengths 257 and 258.
         {
-            std::vector<uint8_t> blk(400u, 'e');
+            std::vector<uint8_t> blk(700u, 'e');
             for (size_t i = 0; i < blk.size(); i += 5u) blk[i] = 'a';
             std::vector<bzs_sequence> seqs = {
                 {80u, 4u, 1u},
                 {0u, 34u, 5u},
                 {12u, 17u, 200u},
-                {1u, 8u, 1500u}
+                {1u, 8u, 1500u},
+                {2u, 257u, 300u},
+                {1u, 258u, 301u}
             };
-            feed_block("adapt_text_block", blk, seqs, 400u - (80u + 4u + 34u + 12u + 17u + 1u + 8u));
+            feed_block("adapt_text_block", blk, seqs, 700u - (80u + 4u + 34u + 12u + 17u + 1u + 8u + 2u + 257u + 1u + 258u));
         }
         // Block 2: 0-match literal-only compressible block
         {
@@ -1522,9 +2052,9 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
                 blk[i] = static_cast<uint8_t>(i & 0xFFu);
             }
             feed_block("adapt_raw_lit_fallback", blk, {}, 1024u);
-            // Verify fallback actually activated (all lit prices == 8 * 256 << 5)
+            // Verify fallback actually activated (all lit prices == 8 * 256 << 8)
             for (uint32_t b = 0u; b < 256u; ++b) {
-                assert(got.lit_prices[b] == ((8u * BULATLZ_OPT_PARSER_BIT_SCALE) << 5));
+                assert(got.lit_prices[b] == ((8u * BULATLZ_OPT_PARSER_BIT_SCALE) << 8));
             }
             ++g_pass;
         }
@@ -1558,7 +2088,7 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
         constexpr uint32_t kN       = 4u;
         constexpr uint32_t kW       = 8u;
         constexpr uint32_t kM       = 32u;
-        constexpr uint32_t kMaxLen  = 256u;
+        constexpr uint32_t kMaxLen  = 258u;
         constexpr uint32_t kOverrun = kMaxLen + 128u;
 
         // Strongly skewed 4-symbol alphabet + structured repeats so adaptive prices significantly beat static Block 0
@@ -1618,28 +2148,29 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
             uint32_t* const out_len   = matches.u32() + 2u * BULATLZ_OUT_STRIDE_U32;
 
             bulatlz_opt_parser_zstd_ctx c3{};
+            TestZstdLongBuf c3_long;
             c3.src       = buf.data();
             c3.match_cur = out_cur;
             c3.match_pos = out_match;
             c3.match_len = out_len;
             c3.prices    = &prices;
-            bulatlz_reset_opt_parser_zstd_block(&c3);
 
-            std::vector<uint8_t> flags(kBlkSize + 1u);
+            std::vector<uint16_t> flags(kBlkSize + 1u);
             TestMatchBuf blk_matches;
             TestZstdSeqBuf block_seqs;
             uint64_t total_cost = 0u, total_lits = 0u, total_mats = 0u;
             uint32_t block_start    = 0u;
             uint32_t parsed_pos     = 0u;
-            uint32_t next_block_end = kBlkSize;
+            uint32_t next_block_end = std::min<uint32_t>(kBlkSize, kSize);
+            c3_long.init(c3, block_start, next_block_end);
 
             auto finish_block = [&](uint64_t block_cost) {
                 total_cost += block_cost;
                 const uint32_t block_len  = next_block_end - block_start;
                 const bool     is_final   = (next_block_end == kSize);
-                flags[block_len]          = static_cast<uint8_t>(c3.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
-                const uint32_t cost_M     = c3.dp_M_cur >> 5;
-                const uint32_t cost_L     = (c3.dp_L - prices.ll_prices[c3.litlen]) >> 5;
+                flags[block_len]          = static_cast<uint16_t>(c3.dp_M_cur & BULATLZ_OPT_ZSTD_FLAG_LEN_MASK);
+                const uint32_t cost_M     = c3.dp_M_cur >> 8;
+                const uint32_t cost_L     = (c3.dp_L - prices.ll_prices[c3.litlen]) >> 8;
                 const bool     end_in_lit = (cost_L < cost_M);
 
                 uint32_t last_lits = 0u;
@@ -1672,9 +2203,9 @@ static void test_adaptive_prices_and_pass4_roundtrip() {
                 }
                 blk_matches.clear();
                 if (parsed_pos < kSize) {
-                    bulatlz_reset_opt_parser_zstd_block(&c3);
                     block_start    = parsed_pos;
                     next_block_end = std::min<uint32_t>(parsed_pos + kBlkSize, kSize);
+                    c3_long.init(c3, block_start, next_block_end);
                 }
             };
 
@@ -1794,13 +2325,15 @@ static void run_bench() {
         }
     }
     ma.append_sentinels();
-    std::vector<uint8_t> flags(N + 1u);
+    std::vector<uint16_t> flags(N + 1u);
 
     std::printf("Isolated AVX2 Zstd Pass 3 microbench (%u pos, %zu matches, %u iters):\n",
                 N, ma.cur.size() - BULATLZ_OPT_PARSER_SENTINEL_PAD, iters);
     for (const KernelEntry& ke : kKernels) {
         uint64_t sink = 0u;
         const auto t0 = std::chrono::steady_clock::now();
+        TestZstdLongBuf bench_long;
+        bench_long.data.assign(static_cast<size_t>(N) + BULATLZ_OPT_ZSTD_MAX_MATCH_LEN, BULATLZ_OPT_PARSER_INF32);
         for (uint32_t it = 0; it < iters; ++it) {
             bulatlz_opt_parser_zstd_ctx ctx{};
             ctx.src        = src.data();
@@ -1812,6 +2345,7 @@ static void run_bench() {
             ctx.pos_end    = N;
             ctx.match_idx  = 0u;
             ctx.best_flags = flags.data();
+            bench_long.rebind(ctx, 0u);
             bulatlz_reset_opt_parser_zstd_block(&ctx);
             sink ^= ke.fn(&ctx);
         }

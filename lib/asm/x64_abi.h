@@ -319,11 +319,17 @@ uint64_t bulatlz_asm_opt_parser_deflate_k5_avx2(bulatlz_opt_parser_ctx* ctx);
 
 #define BULATLZ_OPT_ZSTD_MIN_LEN          3u
 #define BULATLZ_OPT_ZSTD_MAX_LEN          34u          /* Covers all 32 direct Zstd ML_Code 0..31 */
-#define BULATLZ_OPT_ZSTD_MAX_LL           128u         /* Clamped litlen table upper bound */
-#define BULATLZ_OPT_ZSTD_INF_STATE        0x40000000u  /* Unreachable scalar/delayed state (<< 5) */
-#define BULATLZ_OPT_ZSTD_FLAG_LEN_MASK    ((uint8_t)0x1Fu) /* bits 0..4: (best_match_len - 3) in [0..31] */
-#define BULATLZ_OPT_ZSTD_FLAG_MATCH_FROM_L ((uint8_t)0x20u) /* bit 5: match starting at pos came from dp_L */
-#define BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M  ((uint8_t)0x40u) /* bit 6: literal pos -> pos+1 came from dp_M */
+#define BULATLZ_OPT_ZSTD_LEN_BITS         8u           /* 8-bit length tag (len - 3 fits 0..255) */
+#define BULATLZ_OPT_ZSTD_MAX_MATCH_LEN    258u          /* Max length representable by 8-bit tag */
+#define BULATLZ_OPT_ZSTD_LONG_MIN_LEN     35u          /* First length handled via the linear pending long-match buffer */
+#define BULATLZ_OPT_ZSTD_LONG_COUNT       (BULATLZ_OPT_ZSTD_MAX_MATCH_LEN - BULATLZ_OPT_ZSTD_LONG_MIN_LEN + 1u) /* 224 */
+#define BULATLZ_OPT_ZSTD_RENORM_CHUNK       512u         /* Even; preserves uint32_t headroom at << 8 */
+#define BULATLZ_OPT_ZSTD_INVALID_LEN_PACKED 0x40000000u  /* 16384-bit penalty at << 8 (matches DEFLATE << 5) */
+#define BULATLZ_OPT_ZSTD_MAX_LL             128u         /* Clamped litlen table upper bound */
+#define BULATLZ_OPT_ZSTD_INF_STATE        0x40000000u  /* Unreachable scalar/delayed state (<< 8) */
+#define BULATLZ_OPT_ZSTD_FLAG_LEN_MASK    ((uint16_t)0xFFu)  /* bits 0..7: (best_match_len - 3) in [0..255] */
+#define BULATLZ_OPT_ZSTD_FLAG_MATCH_FROM_L ((uint16_t)0x100u) /* bit 8: match starting at pos came from dp_L */
+#define BULATLZ_OPT_ZSTD_FLAG_LIT_FROM_M  ((uint16_t)0x200u) /* bit 9: literal pos -> pos+1 came from dp_M */
 
 /*
  * Precomputed fixed 4-alphabet RFC 8878 price tables for `bulatlz_asm_opt_parser_zstd_k{3,4,5}_avx2`.
@@ -333,30 +339,34 @@ uint64_t bulatlz_asm_opt_parser_deflate_k5_avx2(bulatlz_opt_parser_ctx* ctx);
  *     `lz = bulatlz_clz64((uint64_t)dist + 3u)` in [31..61]:
  *       `of_prices_lz[63 - c] = of_price(c)` for `c` in `2..31` (indices `32..61`),
  *       `of_prices_lz[31]     = of_price(31)` (clamps `dist >= 0xFFFFFFFDu` to code 31).
- *   - `lit_prices[0..255]` holds `lit_price(b) << 5` (low 5 bits = 0).
- *   - `ml_packed[0..31]` holds `(ml_price(len) << 5) | (len - 3)` for `len` in `3..34` in
+ *   - `lit_prices[0..255]` holds `lit_price(b) << 8` (low 8 bits = 0).
+ *   - `ml_packed[0..31]` holds `(ml_price(len) << 8) | (len - 3)` for `len` in `3..34` in
  *     Modulo-2 layout (`ml_packed[bulatlz_opt_parser_dp_slot(len - 3)]`). Disabled lengths
- *     (`len < min_match_len` or `len > max_match_len`) store `BULATLZ_OPT_PARSER_INVALID_LEN_PACKED | (len - 3)`.
- *   - `ll_prices[0..128]` holds `ll_price(k) << 5` (low 5 bits = 0) for `k` in `0..128`.
+ *     (`len < min_match_len` or `len > max_match_len`) store `BULATLZ_OPT_ZSTD_INVALID_LEN_PACKED | (len - 3)`.
+ *   - `ml_long_packed[0..223]` holds the same encoding for `len` in `35..258` (linear order,
+ *     `ml_long_packed[len - 35]`), used for relaxing long matches into the pending linear buffer.
+ *   - `ll_prices[0..128]` holds `ll_price(k) << 8` (low 8 bits = 0) for `k` in `0..128`.
  *   - `diff_ll[0..128]` holds signed `(int32_t)ll_prices[k + 1] - (int32_t)ll_prices[k]`
- *     for `k` in `0..127`, and `diff_ll[128] = 0` (low 5 bits = 0; negative values allowed).
+ *     for `k` in `0..127`, and `diff_ll[128] = 0` (low 8 bits = 0; negative values allowed).
  */
 typedef struct bulatlz_opt_parser_zstd_prices {
     BULATLZ_ALIGNAS(32) uint16_t of_prices_lz[64]; /* +0:    reversed offset prices indexed by lzcnt64(dist + 3) (128 B) */
-    uint32_t                     lit_prices[256];  /* +128:  packed literal prices `lit_price << 5` (1024 B) */
-    uint32_t                     ml_packed[32];    /* +1152: Modulo-2 `(ml_price(len) << 5) | (len - 3)` for len 3..34 (128 B) */
-    uint32_t                     ll_prices[129];   /* +1280: packed `ll_price(k) << 5` for k = 0..128 (516 B) */
+    uint32_t                     lit_prices[256];  /* +128:  packed literal prices `lit_price << 8` (1024 B) */
+    uint32_t                     ml_packed[32];    /* +1152: Modulo-2 `(ml_price(len) << 8) | (len - 3)` for len 3..34 (128 B) */
+    uint32_t                     ll_prices[129];   /* +1280: packed `ll_price(k) << 8` for k = 0..128 (516 B) */
     int32_t                      diff_ll[129];     /* +1796: signed `(ll_prices[k+1] - ll_prices[k])`, [128] = 0 (516 B) */
     uint32_t                     _pad[6];          /* +2312: pad to 32-byte alignment multiple (24 B) */
+    uint32_t                     ml_long_packed[BULATLZ_OPT_ZSTD_LONG_COUNT]; /* +2336: linear `(ml_price(len) << 8) | (len - 3)` for len 35..258 (896 B) */
 } bulatlz_opt_parser_zstd_prices;
 
-BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_zstd_prices) == 2336u, "bulatlz_opt_parser_zstd_prices size mismatch with lib/asm/x64_abi.inc");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, of_prices_lz) == 0u,    "bulatlz_opt_parser_zstd_prices.of_prices_lz offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, lit_prices)   == 128u,  "bulatlz_opt_parser_zstd_prices.lit_prices offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, ml_packed)    == 1152u, "bulatlz_opt_parser_zstd_prices.ml_packed offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, ll_prices)    == 1280u, "bulatlz_opt_parser_zstd_prices.ll_prices offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, diff_ll)      == 1796u, "bulatlz_opt_parser_zstd_prices.diff_ll offset mismatch");
-BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, _pad)         == 2312u, "bulatlz_opt_parser_zstd_prices._pad offset mismatch");
+BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_zstd_prices) == 3232u, "bulatlz_opt_parser_zstd_prices size mismatch with lib/asm/x64_abi.inc");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, of_prices_lz)   == 0u,    "bulatlz_opt_parser_zstd_prices.of_prices_lz offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, lit_prices)     == 128u,  "bulatlz_opt_parser_zstd_prices.lit_prices offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, ml_packed)      == 1152u, "bulatlz_opt_parser_zstd_prices.ml_packed offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, ll_prices)      == 1280u, "bulatlz_opt_parser_zstd_prices.ll_prices offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, diff_ll)        == 1796u, "bulatlz_opt_parser_zstd_prices.diff_ll offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, _pad)           == 2312u, "bulatlz_opt_parser_zstd_prices._pad offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, ml_long_packed) == 2336u, "bulatlz_opt_parser_zstd_prices.ml_long_packed offset mismatch");
 
 /*
  * Streaming context struct shared between C and NASM (`lib/asm/x64_abi.inc`) for
@@ -372,26 +382,32 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_prices, _pad)         == 
  *      sentinel entries (`BULATLZ_OPT_PARSER_SENTINEL_PAD = 8`) past the last valid match:
  *        `match_cur = UINT32_MAX`, `match_pos = UINT32_MAX - 1`, `match_len = 0`.
  *   3. Every match `j` within `[pos_start .. pos_end)` (and up to `K` lookahead slots) MUST
- *      satisfy `match_pos[j] < match_cur[j]` (`dist >= 1`). Match lengths > 34 are clamped to 34;
+ *      satisfy `match_pos[j] < match_cur[j]` (`dist >= 1`). Match lengths > 258 are clamped to 258;
  *      lengths < 3 are masked out automatically via `inv_M_zstd`.
  *   4. `pos_end <= UINT32_MAX - 1` so `pos + 1 < UINT32_MAX` never collides with sentinels.
  *   5. 2-state DP representation across `[pos .. pos + 33]`:
  *        - `dp_M_cur` = `dp_M[pos]`, `dp_M_p1` = `dp_M[pos + 1]`,
- *        - `dp[32]`   = `dp_M[pos + 2 .. pos + 33]` in Modulo-2 layout, each `(rel_cost << 5) | (len - 3)`,
- *        - `dp_L`     = `dp_L[pos]` (`rel_cost << 5`, already includes `ll_prices[litlen]`, low 5 bits = 0),
+ *        - `dp[32]`   = `dp_M[pos + 2 .. pos + 33]` in Modulo-2 layout, each `(rel_cost << 8) | (len - 3)`,
+ *        - `dp_L`     = `dp_L[pos]` (`rel_cost << 8`, already includes `ll_prices[litlen]`, low 8 bits = 0),
  *        - `litlen`   = current literal run length clamped to `[0 .. BULATLZ_OPT_ZSTD_MAX_LL]`.
+ *      Long-match targets `pos + 35 .. pos + 258` are kept in the caller-owned linear
+ *      array `long_dp[target - long_base]` (INF32 = empty) with capacity at least
+ *      `(pos_end - long_base) + 258` entries; `long_dp` must be non-NULL when
+ *      `pos_start < pos_end`.  `long_base` is the block base position (block_start).
  *      Initialize a fresh block with:
  *        `cost_base = 0`, `dp_M_cur = 0`, `dp_M_p1 = BULATLZ_OPT_ZSTD_INF_STATE`,
  *        `dp_L = BULATLZ_OPT_ZSTD_INF_STATE`, `litlen = 0`,
- *        `dp[0] = BULATLZ_OPT_ZSTD_INF_STATE` (`dp_M[2]`), `dp[1..31] = BULATLZ_OPT_PARSER_INF32`.
+ *        `dp[0] = BULATLZ_OPT_ZSTD_INF_STATE` (`dp_M[2]`), `dp[1..31] = BULATLZ_OPT_PARSER_INF32`,
+ *        `long_dp[0 .. (pos_end - long_base) + 257] = BULATLZ_OPT_PARSER_INF32`.
  *   6. On exit, `match_idx` points to the first entry with `match_cur >= pos_end`, all active
- *      states are renormalized by `min(dp_M[pos..pos+33], dp_L - ll_prices[litlen]) & ~31u`
- *      (guaranteeing `dp_L >= ll_prices[litlen]` so negative `diff_ll` never underflows),
- *      and the return value is the exact block-end cost with free trailing literals:
- *        `cost_base + min(dp_M_cur >> 5, (dp_L - ll_prices[litlen]) >> 5)`.
+ *      states are renormalized by `min(dp_M[pos..pos+33], dp_L - ll_prices[litlen]) & ~255u`
+ *      (pending long-buffer entries are renormalized likewise; guaranteeing
+ *      `dp_L >= ll_prices[litlen]` so negative `diff_ll` never underflows), and the return
+ *      value is the exact block-end cost with free trailing literals:
+ *        `cost_base + min(dp_M_cur >> 8, (dp_L - ll_prices[litlen]) >> 8)`.
  *   7. When `pos_start < pos_end`, `best_flags` must point to a writable buffer of at least
- *      `pos_end - pos_start` bytes; each `best_flags[pos - pos_start]` receives:
- *        `(dp_M_cur & 31) | (match_from_lit << 5) | (from_M << 6)`.
+ *      `pos_end - pos_start` `uint16_t` entries; each `best_flags[pos - pos_start]` receives:
+ *        `(dp_M_cur & 0xFF) | (match_from_lit << 8) | (from_M << 9)`.
  *      Empty calls (`pos_start >= pos_end`) do not dereference `best_flags`.
  */
 typedef struct bulatlz_opt_parser_zstd_ctx {
@@ -404,16 +420,19 @@ typedef struct bulatlz_opt_parser_zstd_ctx {
     uint32_t                              pos_start;  /* +48:  inclusive start position */
     uint32_t                              pos_end;    /* +52:  exclusive end position */
     uint32_t                              match_idx;  /* +56:  in/out index into match_* arrays */
-    uint32_t                              dp_M_cur;   /* +60:  in/out dp_M[pos]   ((rel_cost << 5) | (len - 3)) */
-    uint32_t                              dp_M_p1;    /* +64:  in/out dp_M[pos+1] ((rel_cost << 5) | (len - 3)) */
-    uint32_t                              dp_L;       /* +68:  in/out dp_L[pos]   (rel_cost << 5, incl. ll_prices[litlen]) */
+    uint32_t                              dp_M_cur;   /* +60:  in/out dp_M[pos]   ((rel_cost << 8) | (len - 3)) */
+    uint32_t                              dp_M_p1;    /* +64:  in/out dp_M[pos+1] ((rel_cost << 8) | (len - 3)) */
+    uint32_t                              dp_L;       /* +68:  in/out dp_L[pos]   (rel_cost << 8, incl. ll_prices[litlen]) */
     uint32_t                              litlen;     /* +72:  in/out literal run length in [0 .. 128] */
     uint32_t                              _pad;       /* +76:  explicit alignment padding */
     uint32_t                              dp[32];     /* +80:  in/out Modulo-2 dp_M[pos+2 .. pos+33] (128 B) */
-    uint8_t*                              best_flags; /* +208: out: best_flags[pos_end - pos_start] */
+    uint16_t*                             best_flags;     /* +208: out: best_flags[pos_end - pos_start] (uint16_t) */
+    uint32_t*                             long_dp;        /* +216: in/out linear long-match buffer, indexed (pos+len) - long_base */
+    uint32_t                              long_base;      /* +224: block base position subtracted from long buffer indices */
+    uint32_t                              long_cap;       /* +228: capacity of long_dp in uint32_t entries */
 } bulatlz_opt_parser_zstd_ctx;
 
-BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_zstd_ctx) == 216u, "bulatlz_opt_parser_zstd_ctx size mismatch with lib/asm/x64_abi.inc");
+BULATLZ_STATIC_ASSERT(sizeof(bulatlz_opt_parser_zstd_ctx) == 232u, "bulatlz_opt_parser_zstd_ctx size mismatch with lib/asm/x64_abi.inc");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, src)        == 0u,   "bulatlz_opt_parser_zstd_ctx.src offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, match_cur)  == 8u,   "bulatlz_opt_parser_zstd_ctx.match_cur offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, match_pos)  == 16u,  "bulatlz_opt_parser_zstd_ctx.match_pos offset mismatch");
@@ -430,6 +449,9 @@ BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, litlen)     == 72u, 
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, _pad)       == 76u,  "bulatlz_opt_parser_zstd_ctx._pad offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, dp)         == 80u,  "bulatlz_opt_parser_zstd_ctx.dp offset mismatch");
 BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, best_flags) == 208u, "bulatlz_opt_parser_zstd_ctx.best_flags offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, long_dp)   == 216u, "bulatlz_opt_parser_zstd_ctx.long_dp offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, long_base) == 224u, "bulatlz_opt_parser_zstd_ctx.long_base offset mismatch");
+BULATLZ_STATIC_ASSERT(offsetof(bulatlz_opt_parser_zstd_ctx, long_cap)  == 228u, "bulatlz_opt_parser_zstd_ctx.long_cap offset mismatch");
 
 typedef uint64_t (*bulatlz_opt_parser_zstd_kernel_fn)(bulatlz_opt_parser_zstd_ctx* ctx);
 
